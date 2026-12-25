@@ -36,6 +36,13 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The sshd_config parser decides which port the firewall fix keeps open;
+      # one test compares it with the real sshd, and must not be skipped here.
+      - name: Install sshd for the parser comparison
+        run: |
+          sudo apt-get install -y openssh-server
+          sudo mkdir -p /run/sshd
+          echo "SYSMEDIC_REQUIRE_SSHD=1" >> "$GITHUB_ENV"
       - name: Tests
         run: cargo test --workspace --locked
       # Coverage is reported, not gated: a threshold invites tests written to
