@@ -371,7 +371,7 @@
     cause: "A firewall front-end is installed but was never enabled (Ubuntu ships ufw disabled by default; a firewalld install can be switched off the same way)."
     dangerous: "Moderately — every listening service is reachable from the local network."
     impact: "On untrusted networks (cafés, airports), other devices can probe your open ports."
-    remedy: "Enable it: sudo ufw enable on Debian/Ubuntu, or sudo systemctl enable --now firewalld on Fedora/RHEL. The default policy (deny incoming, allow outgoing) suits desktops with no extra rules. SysMedic's one-click fix also keeps SSH reachable when this machine is being administered remotely."
+    remedy: "Enable it: sudo ufw enable on Debian/Ubuntu, or sudo systemctl enable --now firewalld on Fedora/RHEL. The default policy (deny incoming, allow outgoing) suits desktops with no extra rules. If you log in to this machine over SSH, allow its port first (sudo ufw allow 22/tcp, or whichever port sshd uses), or the next login will be refused. SysMedic's one-click fix does that for you, and is not offered when it cannot tell which port SSH uses."
     risk_if_ignored: "Any vulnerable listening service is directly exposed to whoever shares your network."
   ar:
     title: "الجدار الناري مثبت لكنه غير مفعّل"
@@ -379,7 +379,7 @@
     cause: "واجهة جدار ناري مثبّتة لكنها لم تُفعَّل قط (يأتي ufw معطلًا افتراضيًا في Ubuntu، وقد يكون firewalld مثبّتًا ومعطّلًا كذلك)."
     dangerous: "متوسطة — كل خدمة تستمع للشبكة متاحة من الشبكة المحلية."
     impact: "على الشبكات غير الموثوقة (مقاهٍ، مطارات) تستطيع الأجهزة الأخرى فحص منافذك المفتوحة."
-    remedy: "فعّله: sudo ufw enable على Debian/Ubuntu، أو sudo systemctl enable --now firewalld على Fedora/RHEL. السياسة الافتراضية (منع الوارد، سماح الصادر) مناسبة لأجهزة سطح المكتب دون قواعد إضافية. وإصلاح SysMedic بنقرة واحدة يُبقي SSH متاحًا كذلك إن كان الجهاز يُدار عن بُعد."
+    remedy: "فعّله: sudo ufw enable على Debian/Ubuntu، أو sudo systemctl enable --now firewalld على Fedora/RHEL. السياسة الافتراضية (منع الوارد، سماح الصادر) مناسبة لأجهزة سطح المكتب دون قواعد إضافية. إن كنت تدخل هذا الجهاز عبر SSH فاسمح بمنفذه أولاً (sudo ufw allow 22/tcp أو المنفذ الذي يستعمله sshd)، وإلا رُفض الدخول التالي. وإصلاح SysMedic بنقرة واحدة يفعل ذلك عنك، ولا يُعرض إذا تعذّر عليه تحديد منفذ SSH."
     risk_if_ignored: "أي خدمة مستمعة فيها ثغرة تبقى مكشوفة مباشرة لمن يشاركك الشبكة."
 
 - id: security.ssh_password_auth

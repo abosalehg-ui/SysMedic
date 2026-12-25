@@ -735,13 +735,30 @@ pub mod security {
             return vec![];
         }
         let (name, hint) = match sec.firewall_frontend {
-            Some(FirewallFrontend::Firewalld) => {
-                ("firewalld", "sudo systemctl enable --now firewalld")
-            }
+            Some(FirewallFrontend::Firewalld) => (
+                "firewalld",
+                "sudo systemctl enable --now firewalld".to_string(),
+            ),
             // ufw, or an older snapshot that recorded no front-end at all
             // (the field is newer than the flag, and ufw was the only
             // front-end that could produce `Some(false)` back then).
-            _ => ("ufw", "sudo ufw enable"),
+            //
+            // `deny incoming` cuts off new SSH logins, and this hint is made
+            // to be copied: it must carry the same allowance the fix does, or
+            // say what to look up when the port could not be determined.
+            _ => (
+                "ufw",
+                match s.ssh_ports_to_keep() {
+                    Some(ports) => ports
+                        .iter()
+                        .map(|p| format!("sudo ufw allow {p}/tcp && "))
+                        .chain(["sudo ufw enable".to_string()])
+                        .collect(),
+                    None => "sudo ss -tlnp | grep ssh   # then, with that port: \
+                             sudo ufw allow PORT/tcp && sudo ufw enable"
+                        .to_string(),
+                },
+            ),
         };
         vec![Finding::new(
             "security.firewall_inactive",

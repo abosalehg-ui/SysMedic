@@ -180,9 +180,9 @@ impl ThermalSensor {
     /// when it has them and against the fixed thresholds in
     /// [`crate::thresholds::thermal`] otherwise.
     ///
-    /// With a critical limit: `High` from [`crate::thresholds::thermal::HIGH_MARGIN_C`]
-    /// below it (or from the warning limit, when that is lower), `Critical`
-    /// at the limit itself.
+    /// `High` starts at the warning limit, but never more than
+    /// [`crate::thresholds::thermal::HIGH_MARGIN_C`] below the critical one;
+    /// `Critical` starts at the critical limit itself.
     pub fn severity(&self) -> Option<crate::finding::Severity> {
         use crate::finding::Severity;
         let (high, critical) = self.limits();
@@ -195,24 +195,28 @@ impl ThermalSensor {
         }
     }
 
-    /// The (high, critical) thresholds that apply to this sensor.
+    /// The (high, critical) thresholds that apply to this sensor. With no
+    /// limits of its own that is the fixed pair, `HIGH_C` and `CRITICAL_C`.
     pub fn limits(&self) -> (f64, f64) {
         use crate::thresholds::thermal as th;
         let plausible = |v: Option<f64>| v.filter(|&v| v > 0.0 && v < 200.0);
-        match (plausible(self.max_c), plausible(self.crit_c)) {
-            (max, Some(crit)) => {
-                let high = match max {
-                    Some(max) if max < crit => max,
-                    _ => crit - th::HIGH_MARGIN_C,
-                };
-                (high, crit)
-            }
-            // Only a warning limit: that is where High starts; Critical stays
-            // at the fixed cut-off (or just above the warning if that is
-            // higher still).
-            (Some(max), None) => (max, max.max(th::CRITICAL_C)),
-            (None, None) => (th::HIGH_C, th::CRITICAL_C),
-        }
+        let max = plausible(self.max_c);
+        let crit = match plausible(self.crit_c) {
+            Some(crit) => crit,
+            // Only a warning limit, or none: Critical stays at the fixed
+            // cut-off, or at the warning if that is higher still.
+            None => max.unwrap_or(0.0).max(th::CRITICAL_C),
+        };
+        // Many drivers publish a `max` that is a comfort threshold rather
+        // than a danger one: DDR5 modules (spd5118) say 55 °C with a critical
+        // of 85. Trusting it alone made an ordinary 56 °C a High finding that
+        // capped the score at 74 and sent a daily alert, so the reading also
+        // has to be close to the critical limit.
+        let near_critical = crit - th::HIGH_MARGIN_C;
+        let high = max
+            .filter(|&max| max < crit)
+            .map_or(near_critical, |max| max.max(near_critical));
+        (high, crit)
     }
 }
 
@@ -361,8 +365,8 @@ pub struct SecurityInfo {
     pub ssh_permit_root_login: Option<bool>,
     /// Effective `PasswordAuthentication`; `None` when sshd absent/unreadable.
     pub ssh_password_auth: Option<bool>,
-    /// The TCP ports sshd is configured to listen on (every `Port` directive,
-    /// or 22 when none is set). Empty when no `sshd_config` could be read,
+    /// The TCP ports sshd is configured to listen on (`Port` and
+    /// `ListenAddress`, or 22 when neither sets one). Empty when no `sshd_config` could be read,
     /// which means no SSH server is installed.
     ///
     /// Needed because "SSH reachable" used to mean "something listens on 22":
@@ -432,4 +436,132 @@ pub struct SnapInfo {
 pub struct FlatpakInfo {
     /// Runtimes/extensions no application depends on any more.
     pub unused_refs: Vec<String>,
+}
+
+impl Snapshot {
+    /// The SSH ports a firewall must keep open for this machine to stay
+    /// reachable: empty when it does not answer on SSH, and `None` when that
+    /// **cannot be told**, in which case nobody should turn a firewall on
+    /// without looking first.
+    ///
+    /// The ports come from sshd's own configuration
+    /// ([`SecurityInfo::ssh_ports`]), checked against the sockets that are
+    /// really open:
+    ///
+    /// * configured and listening: those ports;
+    /// * configured, nothing listening on them, but other TCP ports are
+    ///   exposed: `None`. One of those may be sshd on a port we failed to
+    ///   read (`ssh.socket` with its own `ListenStream`, `sshd -p`), and
+    ///   allowing the configured port while blocking the real one is a
+    ///   lockout;
+    /// * configured and no TCP port exposed at all (between
+    ///   `systemctl enable ssh` and the next boot): every configured port;
+    /// * no readable `sshd_config`, but a socket exposed on 22: 22.
+    pub fn ssh_ports_to_keep(&self) -> Option<Vec<u16>> {
+        const SSH_DEFAULT_PORT: u16 = 22;
+        let exposed_tcp: Vec<u16> = self
+            .ports
+            .iter()
+            .flatten()
+            .filter(|p| p.exposed && p.proto.starts_with("tcp"))
+            .map(|p| p.port)
+            .collect();
+        let configured = self
+            .security
+            .as_ref()
+            .map(|sec| sec.ssh_ports.as_slice())
+            .unwrap_or_default();
+        if configured.is_empty() {
+            return Some(if exposed_tcp.contains(&SSH_DEFAULT_PORT) {
+                vec![SSH_DEFAULT_PORT]
+            } else {
+                Vec::new()
+            });
+        }
+        let live: Vec<u16> = configured
+            .iter()
+            .copied()
+            .filter(|p| exposed_tcp.contains(p))
+            .collect();
+        if !live.is_empty() {
+            Some(live)
+        } else if exposed_tcp.is_empty() {
+            Some(configured.to_vec())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::finding::Severity;
+
+    fn sensor(temp_c: f64, max_c: Option<f64>, crit_c: Option<f64>) -> ThermalSensor {
+        ThermalSensor {
+            name: "s".into(),
+            temp_c,
+            max_c,
+            crit_c,
+        }
+    }
+
+    #[test]
+    fn a_low_warning_limit_alone_is_not_overheating() {
+        // A DDR5 module one degree past its 55 °C `max`, 29 below critical.
+        assert_eq!(sensor(56.0, Some(55.0), Some(85.0)).severity(), None);
+        assert_eq!(
+            sensor(76.0, Some(55.0), Some(85.0)).severity(),
+            Some(Severity::High)
+        );
+        assert_eq!(
+            sensor(85.0, Some(55.0), Some(85.0)).severity(),
+            Some(Severity::Critical)
+        );
+        // A warning limit close to the critical one is still honoured.
+        assert_eq!(sensor(79.0, Some(80.0), Some(85.0)).severity(), None);
+        assert_eq!(
+            sensor(81.0, Some(80.0), Some(85.0)).severity(),
+            Some(Severity::High)
+        );
+    }
+
+    #[test]
+    fn sensors_without_a_critical_limit_use_the_fixed_one() {
+        assert_eq!(sensor(0.0, None, None).limits(), (85.0, 95.0));
+        assert_eq!(sensor(0.0, Some(60.0), None).limits(), (85.0, 95.0));
+        assert_eq!(sensor(0.0, Some(90.0), None).limits(), (90.0, 95.0));
+        assert_eq!(sensor(0.0, Some(105.0), None).limits(), (95.0, 105.0));
+    }
+
+    #[test]
+    fn ssh_ports_are_unknown_when_the_configured_one_is_not_listening() {
+        let snapshot = |configured: &[u16], exposed: &[u16]| Snapshot {
+            security: Some(SecurityInfo {
+                ssh_ports: configured.to_vec(),
+                ..Default::default()
+            }),
+            ports: Some(
+                exposed
+                    .iter()
+                    .map(|&port| ListeningPort {
+                        proto: "tcp",
+                        address: "0.0.0.0".into(),
+                        port,
+                        exposed: true,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot(&[22], &[22, 80]).ssh_ports_to_keep(),
+            Some(vec![22])
+        );
+        assert_eq!(snapshot(&[22], &[2222]).ssh_ports_to_keep(), None);
+        assert_eq!(snapshot(&[22], &[]).ssh_ports_to_keep(), Some(vec![22]));
+        assert_eq!(snapshot(&[], &[80]).ssh_ports_to_keep(), Some(vec![]));
+        assert_eq!(snapshot(&[], &[22]).ssh_ports_to_keep(), Some(vec![22]));
+    }
 }

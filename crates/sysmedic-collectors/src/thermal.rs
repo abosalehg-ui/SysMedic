@@ -68,7 +68,11 @@ fn read_thermal_zones() -> Vec<ThermalSensor> {
 
 /// The (hot, critical) trip points of a thermal zone, from its
 /// `trip_point_<n>_type` / `trip_point_<n>_temp` pairs. The kernel names the
-/// shutdown threshold `critical` and the throttling one `hot` (or `passive`).
+/// shutdown threshold `critical` and the last warning before it `hot`.
+///
+/// `passive` and `active` are deliberately not read: they are where cooling
+/// *starts* (50 °C on many laptops), so treating one as a limit reported an
+/// idle machine as overheating.
 fn zone_trip_points(zone: &Path) -> (Option<f64>, Option<f64>) {
     let mut hot = None;
     let mut critical = None;
@@ -79,7 +83,7 @@ fn zone_trip_points(zone: &Path) -> (Option<f64>, Option<f64>) {
         let temp = read_millidegrees(zone.join(format!("trip_point_{n}_temp")));
         match kind.as_str() {
             "critical" => critical = critical.or(temp),
-            "hot" | "passive" => hot = hot.or(temp),
+            "hot" => hot = hot.or(temp),
             _ => {}
         }
     }
@@ -169,7 +173,10 @@ mod tests {
         fs::write(zone.join("trip_point_0_temp"), "105000\n").unwrap();
         fs::write(zone.join("trip_point_1_type"), "passive\n").unwrap();
         fs::write(zone.join("trip_point_1_temp"), "95000\n").unwrap();
-        assert_eq!(zone_trip_points(zone), (Some(95.0), Some(105.0)));
+        fs::write(zone.join("trip_point_2_type"), "hot\n").unwrap();
+        fs::write(zone.join("trip_point_2_temp"), "100000\n").unwrap();
+        // The passive point (95) is where throttling begins, not a limit.
+        assert_eq!(zone_trip_points(zone), (Some(100.0), Some(105.0)));
         // A zone without trip points yields nothing, not a panic.
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(zone_trip_points(empty.path()), (None, None));
