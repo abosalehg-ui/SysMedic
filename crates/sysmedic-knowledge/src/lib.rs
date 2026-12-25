@@ -140,6 +140,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tanween_is_written_one_way() {
+        // The policy at the top of knowledge.yaml.
+        let other_form = "\u{0627}\u{064B}";
+        let body = include_str!("../data/knowledge.yaml");
+        for (n, line) in body.lines().enumerate() {
+            let is_policy = line.starts_with('#');
+            assert!(is_policy || !line.contains(other_form), "line {}", n + 1);
+        }
+    }
+
+    #[test]
     fn knowledge_base_parses() {
         assert!(!KNOWLEDGE.is_empty());
     }

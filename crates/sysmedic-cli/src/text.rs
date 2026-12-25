@@ -39,9 +39,9 @@ fn chrome(lang: Lang) -> Chrome {
         },
         Lang::Ar => Chrome {
             health_score: "الدرجة الصحية",
-            healthy: "لا توجد مشاكل — النظام يبدو سليماً.",
+            healthy: "لا توجد مشاكل — النظام يبدو سليمًا.",
             findings_intro_prefix: "عدد النتائج: ",
-            findings_intro_suffix: "، الأخطر أولاً:",
+            findings_intro_suffix: "، الأخطر أولًا:",
             remedy: "العلاج:",
             try_: "جرّب:",
             skipped: "فحوص متخطاة:",
@@ -73,6 +73,10 @@ pub struct Tools {
     pub cannot_read_journal: &'static str,
     pub reverted: &'static str,
     pub requesting_auth: &'static str,
+    pub plan_changed: &'static str,
+    pub apply_this: &'static str,
+    pub not_applied: &'static str,
+    pub plan_changed_no_terminal: &'static str,
     pub scanning: &'static str,
     pub empty_or_unreadable: &'static str,
     pub network: &'static str,
@@ -145,6 +149,12 @@ pub fn tools(lang: Lang) -> &'static Tools {
             cannot_read_journal: "(cannot read journal:",
             reverted: "reverted",
             requesting_auth: "Requesting authorization",
+            plan_changed: "Nothing was changed. With root's view of the system, the fix would do \
+                           this instead of what was shown above:",
+            apply_this: "Apply this? [y/N]",
+            not_applied: "not applied",
+            plan_changed_no_terminal: "not applied: the plan is not the one previewed, and there \
+                                       is no terminal to ask on",
             scanning: "Scanning",
             empty_or_unreadable: "(empty or unreadable)",
             network: "Network",
@@ -203,6 +213,11 @@ pub fn tools(lang: Lang) -> &'static Tools {
             cannot_read_journal: "(تعذّرت قراءة السجل:",
             reverted: "تُراجِع عن",
             requesting_auth: "جارٍ طلب التفويض",
+            plan_changed: "لم يتغيّر شيء. ما يراه root في النظام يجعل الإصلاح يفعل هذا بدل المعروض \
+                           أعلاه:",
+            apply_this: "هل تطبّق هذا؟ [y/N]",
+            not_applied: "لم يُطبَّق",
+            plan_changed_no_terminal: "لم يُطبَّق: الخطة غير التي عُرضت، ولا توجد طرفية للسؤال",
             scanning: "جارٍ فحص",
             empty_or_unreadable: "(فارغ أو غير قابل للقراءة)",
             network: "الشبكة",
@@ -242,7 +257,7 @@ pub fn tools(lang: Lang) -> &'static Tools {
             deep_header: "شرح معمّق",
             deep_unavailable: "الشرح المعمّق غير متاح؛ عُرض الجواب الأوفلاين أعلاه.",
             deep_needs_key: "يحتاج ‎--deep‎ إلى مفتاح Claude API. اضبط ‎ANTHROPIC_API_KEY‎ \
-                             لتفعيله (واختيارياً ‎SYSMEDIC_LLM_MODEL‎ لاختيار النموذج).",
+                             لتفعيله (واختياريًا ‎SYSMEDIC_LLM_MODEL‎ لاختيار النموذج).",
         },
     }
 }

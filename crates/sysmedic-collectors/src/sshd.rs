@@ -211,7 +211,7 @@ fn glob(pattern: &Path) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         if libc::glob(pattern.as_ptr(), 0, None, &mut result) == 0 {
             for i in 0..result.gl_pathc {
-                let path = std::ffi::CStr::from_ptr(*result.gl_pathv.add(i as usize));
+                let path = std::ffi::CStr::from_ptr(*result.gl_pathv.add(i));
                 paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())));
             }
         }

@@ -191,7 +191,18 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<u8> {
-    let cli = Cli::parse();
+    // Not `Cli::parse()`: clap exits 2 on a bad argument, which is what
+    // `--exit-code` documents as "the worst finding is Critical", so a typo in
+    // a monitoring script read as a failing machine.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Also how clap delivers `--help` and `--version`, on stdout.
+            let failed = e.use_stderr();
+            e.print()?;
+            return Ok(if failed { exit::ERROR } else { exit::HEALTHY });
+        }
+    };
     let lang = resolve_lang(cli.lang);
     let t = text::tools(lang);
     match cli.command.unwrap_or(Command::Checkup {

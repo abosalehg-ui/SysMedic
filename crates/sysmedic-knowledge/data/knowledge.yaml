@@ -7,6 +7,8 @@
 #     below it — inside the same paragraph a reader sees at once.
 #   * Digits stay Western (0-9), matching how Saudi interfaces render numbers
 #     and how the values arrive from the collectors.
+#   * Tanween fath goes on the letter before the alif: `ًا`, as in «دائمًا», in
+#     every Arabic string of the project. The files used to mix it with `اً`.
 #   * A literal shell command, path, unit name or size suffix keeps its Latin
 #     form: it is text the user has to type back verbatim.
 #   * Interpolated values ({0}, {1}, …) are wrapped in bidi isolates by
@@ -36,7 +38,7 @@
     remedy: "Close or restart the heaviest applications (see the top-memory list in the report). Consider adding RAM or enabling zram."
     risk_if_ignored: "The system will thrash or the kernel will kill processes, possibly losing unsaved work."
   ar:
-    title: "لم يتبق متاحاً سوى {0}٪ من الذاكرة"
+    title: "لم يتبق متاحًا سوى {0}٪ من الذاكرة"
     summary: "{1} MiB متاحة من أصل {2} MiB."
     cause: "التطبيقات العاملة (غالبًا المتصفحات أو بيئات التطوير أو عمليات بها تسريب ذاكرة) تستهلك كل الذاكرة الفعلية تقريبًا."
     dangerous: "متوسطة الخطورة: سيبدأ النظام بالتبديل إلى Swap، وفي أسوأ الحالات يقتل OOM Killer تطبيقاتك."
@@ -53,7 +55,7 @@
     risk_if_ignored: "Persistent sluggishness and extra wear on SSDs from constant swapping."
   ar:
     title: "النظام تحت ضغط ذاكرة ويستخدم Swap بكثافة"
-    summary: "{0}٪ من مساحة Swap مستخدمة والذاكرة المتاحة منخفضة — سيبدو النظام بطيئاً."
+    summary: "{0}٪ من مساحة Swap مستخدمة والذاكرة المتاحة منخفضة — سيبدو النظام بطيئًا."
     cause: "نفدت الذاكرة الفعلية، فيدفع النظام صفحات الذاكرة إلى قسم Swap الأبطأ بكثير."
     dangerous: "ليست خطيرة فورًا، لكنها السبب الأول لإحساس «النظام صار بطيئًا فجأة»."
     impact: "تقطيع في التطبيقات وثوانٍ من الانتظار عند التبديل بين النوافذ."
@@ -117,7 +119,7 @@
     risk_if_ignored: "Silent loss of the function the unit provides, often noticed only when it is needed."
   ar:
     title: "{0} من وحدات systemd في حالة فشل"
-    summary: "فشل الوحدات يعني أن شيئاً طُلب من النظام تشغيله وهو معطّل."
+    summary: "فشل الوحدات يعني أن شيئًا طُلب من النظام تشغيله وهو معطّل."
     cause: "انهارت وحدة systemd أو بلغت حد إعادة التشغيل أو فشل شرط بدئها (إعداد خاطئ، ملف مفقود، اعتماد ناقص)."
     dangerous: "حسب الوحدة — فشل خدمة نسخ احتياطي أو أمان مهم جدًا؛ خدمة شكلية أقل أهمية."
     impact: "ما تقدمه الوحدة متوقف: نسخ احتياطي، طباعة، تحديثات، مراقبة."
@@ -198,7 +200,7 @@
   ar:
     title: "ذاكرة حزم pacman المؤقتة تشغل {0} GiB"
     summary: "يحتفظ pacman بكل نسخة نزّلها من كل حزمة في ‎/var/cache/pacman/pkg حتى تُنظَّف."
-    cause: "لا ينظّف pacman ذاكرته المؤقتة تلقائياً: كل نسخة نُزّلت من أي حزمة تبقى في ‎/var/cache/pacman/pkg."
+    cause: "لا ينظّف pacman ذاكرته المؤقتة تلقائيًا: كل نسخة نُزّلت من أي حزمة تبقى في ‎/var/cache/pacman/pkg."
     dangerous: "لا — يستهلك مساحة قرص فقط."
     impact: "تتراكم عدة غيغابايتات من أرشيفات الحزم القديمة مع الوقت وقد تضيّق على نظام ملفات جذري صغير."
     remedy: "نفّذ paccache -rk2 (من pacman-contrib) للاحتفاظ بآخر نسختين من كل حزمة، أو pacman -Sc لحذف أرشيفات الحزم غير المثبتة."
@@ -229,7 +231,7 @@
     risk_if_ignored: "A growing backlog that makes future upgrades slower and more error-prone."
   ar:
     title: "{0} من تحديثات الحزم معلّقة"
-    summary: "تراكم كبير من التحديثات يجمع أخطاءً عولجت أصلاً في المنبع."
+    summary: "تراكم كبير من التحديثات يجمع أخطاءً عولجت أصلًا في المنبع."
     cause: "لم تُطبَّق التحديثات الاعتيادية منذ فترة."
     dangerous: "ليست عاجلة، ما لم تتضمن تحديثات أمنية."
     impact: "تفوتك إصلاحات علل وتصبح الترقية القادمة أكبر وأكثر خطورة."
@@ -379,7 +381,7 @@
     cause: "واجهة جدار ناري مثبّتة لكنها لم تُفعَّل قط (يأتي ufw معطلًا افتراضيًا في Ubuntu، وقد يكون firewalld مثبّتًا ومعطّلًا كذلك)."
     dangerous: "متوسطة — كل خدمة تستمع للشبكة متاحة من الشبكة المحلية."
     impact: "على الشبكات غير الموثوقة (مقاهٍ، مطارات) تستطيع الأجهزة الأخرى فحص منافذك المفتوحة."
-    remedy: "فعّله: sudo ufw enable على Debian/Ubuntu، أو sudo systemctl enable --now firewalld على Fedora/RHEL. السياسة الافتراضية (منع الوارد، سماح الصادر) مناسبة لأجهزة سطح المكتب دون قواعد إضافية. إن كنت تدخل هذا الجهاز عبر SSH فاسمح بمنفذه أولاً (sudo ufw allow 22/tcp أو المنفذ الذي يستعمله sshd)، وإلا رُفض الدخول التالي. وإصلاح SysMedic بنقرة واحدة يفعل ذلك عنك، ولا يُعرض إذا تعذّر عليه تحديد منفذ SSH."
+    remedy: "فعّله: sudo ufw enable على Debian/Ubuntu، أو sudo systemctl enable --now firewalld على Fedora/RHEL. السياسة الافتراضية (منع الوارد، سماح الصادر) مناسبة لأجهزة سطح المكتب دون قواعد إضافية. إن كنت تدخل هذا الجهاز عبر SSH فاسمح بمنفذه أولًا (sudo ufw allow 22/tcp أو المنفذ الذي يستعمله sshd)، وإلا رُفض الدخول التالي. وإصلاح SysMedic بنقرة واحدة يفعل ذلك عنك، ولا يُعرض إذا تعذّر عليه تحديد منفذ SSH."
     risk_if_ignored: "أي خدمة مستمعة فيها ثغرة تبقى مكشوفة مباشرة لمن يشاركك الشبكة."
 
 - id: security.ssh_password_auth
@@ -407,7 +409,7 @@
     risk_if_ignored: "Any vulnerability in an exposed service is reachable by everyone sharing your network."
   ar:
     title: "{0} من الخدمات تُنصت على الشبكة"
-    summary: "هذه المنافذ تقبل اتصالات من أجهزة أخرى. تأكد أن كلاً منها مقصود، ودَع الجدار الناري يغطي البقية."
+    summary: "هذه المنافذ تقبل اتصالات من أجهزة أخرى. تأكد أن كلًا منها مقصود، ودَع الجدار الناري يغطي البقية."
     cause: "خدمة أو أكثر مرتبطة بكل واجهات الشبكة (0.0.0.0 أو ::) بدلًا من localhost فقط."
     dangerous: "حسب الخدمة: قاعدة بيانات أو خادم تنقيح مكشوف للشبكة خطر؛ خدمة طباعة أقل خطورة."
     impact: "تستطيع الأجهزة الأخرى على شبكتك الاتصال بهذه الخدمات مباشرة."
@@ -486,10 +488,10 @@
     remedy: "Refresh the index (sudo apt update, sudo dnf makecache or sudo pacman -Sy), then re-run the checkup. If this keeps happening, re-enable the distribution's automatic update timer."
     risk_if_ignored: "Known vulnerabilities stay unpatched while the report says everything is fine — the worst combination of the two."
   ar:
-    title: "فهرس الحزم عمره {0} يوماً"
+    title: "فهرس الحزم عمره {0} يومًا"
     summary: "تُحسب أعداد التحديثات المعلّقة من هذا الفهرس، فالفهرس القديم قد يُظهر أنه لا توجد تحديثات أمنية بينما عدة تحديثات تنتظر."
-    cause: "لم يُحدَّث فهرس الحزم — إمّا أن مؤقّت التحديث التلقائي متوقّف أو معطّل، أو أن الجهاز نادراً ما يتصل بالإنترنت."
-    dangerous: "بشكل غير مباشر، وهذا سبب التنبيه أصلاً: الفحص يخبرك بعدد التحديثات الأمنية المعلّقة، وهو يحسبها من هذا الفهرس."
-    impact: "قد يقول الفحص إنه لا توجد تحديثات أمنية معلّقة بينما عدة تحديثات تنتظر فعلاً، فيبدو قسم الأمان سليماً استناداً إلى أدلة عمرها شهور."
+    cause: "لم يُحدَّث فهرس الحزم — إمّا أن مؤقّت التحديث التلقائي متوقّف أو معطّل، أو أن الجهاز نادرًا ما يتصل بالإنترنت."
+    dangerous: "بشكل غير مباشر، وهذا سبب التنبيه أصلًا: الفحص يخبرك بعدد التحديثات الأمنية المعلّقة، وهو يحسبها من هذا الفهرس."
+    impact: "قد يقول الفحص إنه لا توجد تحديثات أمنية معلّقة بينما عدة تحديثات تنتظر فعلًا، فيبدو قسم الأمان سليمًا استنادًا إلى أدلة عمرها شهور."
     remedy: "حدّث الفهرس (sudo apt update أو sudo dnf makecache أو sudo pacman -Sy) ثم أعد الفحص. وإن تكرّر الأمر، أعد تفعيل مؤقّت التحديث التلقائي في توزيعتك."
     risk_if_ignored: "تبقى ثغرات معروفة دون ترقيع بينما يقول التقرير إن كل شيء سليم — وهو أسوأ اجتماع للأمرين."

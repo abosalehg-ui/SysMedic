@@ -71,7 +71,33 @@ fn stop_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Ignores Ctrl+C and a closed terminal while a fix command runs.
+///
+/// The command is in a process group of its own, so those signals reach only
+/// this process. Dying from one would leave a root `apt-get` running with
+/// nobody to enforce the timeout or to record in the journal how it ended.
+struct IgnoreInterrupts([(libc::c_int, libc::sighandler_t); 2]);
+
+impl IgnoreInterrupts {
+    fn new() -> Self {
+        // SAFETY: installs SIG_IGN, which runs no code of ours.
+        IgnoreInterrupts(
+            [libc::SIGINT, libc::SIGHUP].map(|s| (s, unsafe { libc::signal(s, libc::SIG_IGN) })),
+        )
+    }
+}
+
+impl Drop for IgnoreInterrupts {
+    fn drop(&mut self) {
+        for (signal, previous) in self.0 {
+            // SAFETY: restores the disposition `new` was given back.
+            unsafe { libc::signal(signal, previous) };
+        }
+    }
+}
+
 fn run_with_timeout(command: &FixCommand, timeout: Duration) -> Result<String, String> {
+    let _uninterrupted = IgnoreInterrupts::new();
     let mut child = Command::new(&command.program)
         .args(&command.args)
         .env("PATH", SAFE_PATH)

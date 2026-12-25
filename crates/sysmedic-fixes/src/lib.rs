@@ -282,6 +282,18 @@ pub fn collectors_for(fix_id: &str) -> Option<&'static [&'static str]> {
     Some(fixes::find(fix_id)?.needs_collectors())
 }
 
+/// Every collector some fix reads: what listing the applicable fixes needs.
+pub fn collectors_for_all() -> Vec<&'static str> {
+    let mut names: Vec<_> = fixes::all()
+        .iter()
+        .flat_map(|fix| fix.needs_collectors())
+        .copied()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// The helper that handles `undo`.
 ///
 /// Only a `reversible` entry is ever undoable, and a reversible low-risk fix

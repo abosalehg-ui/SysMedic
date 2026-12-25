@@ -4,22 +4,23 @@
 //! When invoked unprivileged it delegates to the pkexec-launched
 //! `sysmedic-fix-helper`, so authorization always goes through polkit.
 
-use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::io::{IsTerminal as _, Write as _};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{bail, Result};
 use owo_colors::{OwoColorize, Stream};
-use sysmedic_core::{Lang, Snapshot};
+use sysmedic_core::fix::FixPlan;
+use sysmedic_core::Lang;
 use sysmedic_fixes::{self as fixes, Journal, RealRunner};
 
 use crate::text::tools;
 
-/// The journal this process may write (root only, in practice).
+/// The journal this process may write (root only, in practice), locked.
 fn journal() -> Result<Journal> {
     let path = fixes::journal_path().ok_or_else(|| {
         anyhow::anyhow!("no journal location: neither HOME nor XDG_STATE_HOME is set")
     })?;
-    Ok(Journal::load(path)?)
+    Ok(Journal::open_exclusive(path)?)
 }
 
 /// The journal to *read* for a preview.
@@ -35,14 +36,10 @@ fn readable_journal() -> Result<Journal> {
     Ok(Journal::load(path)?)
 }
 
-fn collect() -> Snapshot {
-    sysmedic_collectors::default_snapshot()
-}
-
 /// `sysmedic fix` with no id: list every fix that applies right now.
 pub fn list(lang: Lang) -> Result<()> {
     let t = tools(lang);
-    let snapshot = collect();
+    let snapshot = sysmedic_collectors::collect_only(&fixes::collectors_for_all());
     let plans = fixes::applicable_plans(&snapshot);
     if plans.is_empty() {
         println!(
@@ -75,7 +72,14 @@ pub fn list(lang: Lang) -> Result<()> {
 /// `sysmedic fix <id>`: preview, then (with `--yes`) apply.
 pub fn apply(id: &str, dry_run: bool, yes: bool, lang: Lang) -> Result<()> {
     let t = tools(lang);
-    let snapshot = collect();
+    // Before looking at the system, like the helper: the plan has to reflect
+    // whatever another fix was still changing.
+    let mut root_journal = if yes && !dry_run && fixes::is_root() {
+        Some(journal()?)
+    } else {
+        None
+    };
+    let snapshot = sysmedic_collectors::collect_only(fixes::collectors_for(id).unwrap_or_default());
     let Some(plan) = fixes::plan(id, &snapshot) else {
         bail!("fix '{id}' is unknown or not applicable right now (see `sysmedic fix`)");
     };
@@ -100,9 +104,8 @@ pub fn apply(id: &str, dry_run: bool, yes: bool, lang: Lang) -> Result<()> {
         return Ok(());
     }
 
-    if fixes::is_root() {
-        let mut journal = journal()?;
-        let outcome = fixes::apply(&plan, &RealRunner, &mut journal)?;
+    if let Some(journal) = &mut root_journal {
+        let outcome = fixes::apply(&plan, &RealRunner, journal)?;
         println!(
             "{} {} {}.",
             "✓".if_supports_color(Stream::Stdout, |t| t.green()),
@@ -119,19 +122,52 @@ pub fn apply(id: &str, dry_run: bool, yes: bool, lang: Lang) -> Result<()> {
         }
         Ok(())
     } else {
+        apply_through_helper(plan, lang)
+    }
+}
+
+/// Have the privileged helper apply `plan`, asking again if it turns out that
+/// as root the fix would do something else.
+fn apply_through_helper(mut plan: FixPlan, lang: Lang) -> Result<()> {
+    let t = tools(lang);
+    loop {
         // Which helper — and therefore which polkit prompt — depends on
         // whether this fix can be undone.
-        let helper =
-            fixes::helper_for_fix(id).ok_or_else(|| anyhow::anyhow!("fix '{id}' is unknown"))?;
+        let helper = fixes::helper_for_fix(&plan.id)
+            .ok_or_else(|| anyhow::anyhow!("fix '{}' is unknown", plan.id))?;
         // The fingerprint ties the helper's run to the plan previewed above:
-        // it rebuilds the plan as root and refuses if that one would run
-        // anything else.
+        // it rebuilds the plan as root and refuses if that one would do
+        // anything else, printing it instead.
         let fingerprint = plan.fingerprint();
-        delegate(
+        let out = delegate(
             &helper,
-            &["apply", id, &fingerprint, &fixes::helper_lang_arg(lang)],
+            &[
+                "apply",
+                &plan.id,
+                &fingerprint,
+                &fixes::helper_lang_arg(lang),
+            ],
             lang,
-        )
+        )?;
+        let changed = (out.status.code() == Some(fixes::HELPER_PLAN_CHANGED.into()))
+            .then(|| fixes::plan_from_wire(&String::from_utf8_lossy(&out.stdout), &plan.id))
+            .flatten();
+        let Some(rebuilt) = changed else {
+            return finish(&out);
+        };
+        println!("{}\n\n{}", t.plan_changed, rebuilt.preview_in(lang));
+        // `--yes` was consent to the first preview, not to this one.
+        if !std::io::stdin().is_terminal() {
+            bail!("{}", t.plan_changed_no_terminal);
+        }
+        print!("{} ", t.apply_this);
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes" | "نعم") {
+            bail!("{}", t.not_applied);
+        }
+        plan = rebuilt;
     }
 }
 
@@ -189,17 +225,17 @@ pub fn undo(yes: bool, lang: Lang) -> Result<()> {
         );
         Ok(())
     } else {
-        delegate(
+        finish(&delegate(
             &fixes::undo_helper(),
             &["undo", &fixes::helper_lang_arg(lang)],
             lang,
-        )
+        )?)
     }
 }
 
-/// Replace this process with `pkexec <helper> <args...>` so polkit authorizes
-/// the privileged step. Never returns on success.
-fn delegate(helper: &str, args: &[&str], lang: Lang) -> Result<()> {
+/// Run `pkexec <helper> <args...>`, so polkit authorizes the privileged step.
+/// Its stderr goes straight to the terminal; its stdout is returned.
+fn delegate(helper: &str, args: &[&str], lang: Lang) -> Result<Output> {
     eprintln!(
         "{}",
         format!(
@@ -209,7 +245,26 @@ fn delegate(helper: &str, args: &[&str], lang: Lang) -> Result<()> {
         )
         .dimmed()
     );
-    let err = Command::new("pkexec").arg(helper).args(args).exec();
-    // exec only returns on failure.
-    bail!("could not launch pkexec: {err}. Is polkit installed and the helper at {helper}?");
+    Command::new("pkexec")
+        .arg(helper)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "could not launch pkexec: {err}. Is polkit installed and the helper at {helper}?"
+            )
+        })
+}
+
+/// Report how the helper ended. A failure has already explained itself on
+/// stderr; what matters here is that it does not become exit code 1 or 2,
+/// which this program uses for the state of the machine.
+fn finish(out: &Output) -> Result<()> {
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() {
+        bail!("the privileged helper did not complete ({})", out.status);
+    }
+    Ok(())
 }
