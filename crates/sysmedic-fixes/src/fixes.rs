@@ -3,8 +3,10 @@
 //! commands — so every fix is unit-tested against fixture snapshots.
 
 use std::sync::LazyLock;
+
+use crate::command::CommandRunner;
 use sysmedic_core::fix::{FixCommand, FixPlan};
-use sysmedic_core::lang::LocalizedText;
+use sysmedic_core::lang::{count_ar, LocalizedText};
 use sysmedic_core::{thresholds, Severity, Snapshot};
 
 /// Which polkit action authorizes a fix.
@@ -99,26 +101,30 @@ pub trait Fix: Send + Sync {
     fn undo_from(&self, _restore: Option<&str>) -> Vec<FixCommand> {
         self.undo()
     }
+
+    /// Look at the system, as root and just before applying `plan`, for state
+    /// an unprivileged preview could not see. It can only take away from the
+    /// approved plan: skip a command, or correct what `undo` will put back.
+    fn preflight(&self, plan: &FixPlan, _runner: &dyn CommandRunner) -> Preflight {
+        Preflight {
+            skip: Vec::new(),
+            restore: plan.restore.clone(),
+        }
+    }
 }
 
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-/// How many package names a preview lists before summarising the rest. Enough
-/// to recognise what is going, short enough to stay readable in a dialog.
-const PREVIEW_PACKAGE_LIMIT: usize = 12;
-
-/// A readable package list for a fix preview, truncated with a count.
-fn package_list(packages: &[String]) -> String {
-    if packages.len() <= PREVIEW_PACKAGE_LIMIT {
-        return packages.join(", ");
-    }
-    format!(
-        "{}, … (+{})",
-        packages[..PREVIEW_PACKAGE_LIMIT].join(", "),
-        packages.len() - PREVIEW_PACKAGE_LIMIT
-    )
+/// What to change about running a plan, decided from the state of the system at
+/// the moment it is applied.
+#[derive(Debug, Default)]
+pub struct Preflight {
+    /// Commands that would change nothing useful here, and are not run.
+    pub skip: Vec<FixCommand>,
+    /// Replaces [`FixPlan::restore`] in the journal entry.
+    pub restore: Option<String>,
 }
 
 pub struct AptClean;
@@ -148,11 +154,12 @@ impl Fix for AptClean {
                 ),
                 format!(
                     "حذف ملفات .deb المخزّنة في ‎/var/cache/apt/archives، ما يحرّر نحو \
-                     {:.1} غيغابايت. تُعاد الحزم تنزيلاً عند الحاجة إليها.",
+                     {:.1} غيغابايت. تُعاد الحزم تنزيلًا عند الحاجة إليها.",
                     gib(bytes)
                 ),
             ),
             commands: vec![FixCommand::new("apt-get", &["clean"])],
+            scope: vec![],
             affected_paths: vec!["/var/cache/apt/archives".into()],
             reversible: false,
             undo: vec![],
@@ -189,12 +196,13 @@ impl Fix for JournalVacuum {
                     gib(bytes)
                 ),
                 format!(
-                    "يستهلك السجلّ حالياً {:.1} غيغابايت. سيُبقي هذا الإجراء أحدث 200 ميغابايت \
+                    "يستهلك السجلّ حاليًا {:.1} غيغابايت. سيُبقي هذا الإجراء أحدث 200 ميغابايت \
                      من السجلّات ويحذف المدخلات المؤرشفة الأقدم.",
                     gib(bytes)
                 ),
             ),
             commands: vec![FixCommand::new("journalctl", &["--vacuum-size=200M"])],
+            scope: vec![],
             affected_paths: vec!["/var/log/journal".into()],
             reversible: false,
             undo: vec![],
@@ -225,26 +233,29 @@ impl Fix for AutoremoveKernels {
         if kernels.len() <= thresholds::packages::OLD_KERNELS_KEPT {
             return None;
         }
-        // The preview is the consent contract for an irreversible privileged
-        // change, so it must name what will actually be removed. The old text
-        // spoke only of kernels while `autoremove --purge` deletes every
-        // auto-installed package nothing needs any more — and `--purge` takes
-        // their /etc configuration with them. The list comes from an
-        // unprivileged `apt-get -s` simulation run by the collector.
+        // What apt itself says it would remove, from an unprivileged
+        // `apt-get -s` simulation run by the collector. An old kernel is not
+        // in it when it was installed by hand or apt still wants to keep it,
+        // and then this fix would ask for a password and free nothing.
         let removed = &packages.autoremovable;
-        let (extra_en, extra_ar) = if removed.is_empty() {
+        let is_kernel = |p: &&String| p.starts_with("linux-image-");
+        let images = removed.iter().filter(is_kernel).count();
+        if images == 0 {
+            return None;
+        }
+        // The preview is the consent contract for an irreversible privileged
+        // change, so it must name what will actually be removed: `autoremove
+        // --purge` deletes every auto-installed package nothing needs any
+        // more, and takes their /etc configuration with them.
+        let others = removed.len() - images;
+        let (others_en, others_ar) = if others == 0 {
             (String::new(), String::new())
         } else {
             (
+                format!(", and {others} other auto-installed package(s) nothing needs any more"),
                 format!(
-                    "\n\nIt will remove {} package(s) in total: {}.",
-                    removed.len(),
-                    package_list(removed)
-                ),
-                format!(
-                    "\n\nسيزيل {} إجمالاً: {}.",
-                    sysmedic_core::lang::count_ar(removed.len() as u64, "حزمة", "حزمتين", "حزم"),
-                    package_list(removed)
+                    "، ومعها {} مُثبَّتة تلقائيًا لم تعد لازمة",
+                    count_ar(others as u64, "حزمة أخرى", "حزمتين أخريين", "حزم أخرى")
                 ),
             )
         };
@@ -253,21 +264,25 @@ impl Fix for AutoremoveKernels {
             title: self.title(),
             description: LocalizedText::new(
                 format!(
-                    "Purge {} old kernel image(s) and any auto-installed packages no longer \
-                     needed, including their configuration files in /etc. The running kernel \
-                     and one fallback are always kept.{extra_en}",
-                    kernels.len()
+                    "Purge {images} old kernel image(s){others_en}, including their \
+                     configuration files in /etc. The running kernel is always kept. Every \
+                     package is listed below."
                 ),
                 format!(
-                    "إزالة {} من صور النواة القديمة وأي حزم مُثبَّتة تلقائياً لم تعد لازمة، \
-                     بما في ذلك ملفات إعداداتها في ‎/etc. تُحفَظ دائماً النواة العاملة ونواة \
-                     احتياطية واحدة.{extra_ar}",
-                    kernels.len()
+                    "إزالة {}{others_ar}، بما في ذلك ملفات إعداداتها في ‎/etc. تُحفَظ النواة \
+                     العاملة دائمًا. كل الحزم مذكورة أدناه.",
+                    count_ar(
+                        images as u64,
+                        "صورة نواة قديمة",
+                        "صورتَي نواة قديمتين",
+                        "صور نواة قديمة"
+                    )
                 ),
             ),
             commands: vec![FixCommand::new("apt-get", &["autoremove", "--purge", "-y"])],
             // `/etc` is listed because `--purge` deletes the removed packages'
             // configuration there; omitting it understated the blast radius.
+            scope: removed.clone(),
             affected_paths: vec!["/boot".into(), "/lib/modules".into(), "/etc".into()],
             reversible: false,
             undo: vec![],
@@ -367,15 +382,16 @@ impl Fix for SnapRetain {
                         .unwrap_or_default()
                 ),
                 format!(
-                    "ضبط snapd للاحتفاظ بـ {TARGET_RETAIN} نسختين فقط لكل snap (يُحتفظ حالياً بـ {} \
-                     نسخة معطّلة{}). يحذف snapd الزائد عند التحديث التالي.",
-                    snap.disabled_revisions,
+                    "ضبط snapd للاحتفاظ بنسختين فقط لكل snap (المعطّل حاليًا: {}{}). يحذف snapd \
+                     الزائد عند التحديث التالي.",
+                    count_ar(snap.disabled_revisions.into(), "نسخة", "نسختان", "نسخ"),
                     snap.refresh_retain
                         .map(|r| format!("، وقيمة refresh.retain الحالية {r}"))
                         .unwrap_or_default()
                 ),
             ),
             commands: Self::set_retain(TARGET_RETAIN),
+            scope: vec![],
             affected_paths: vec!["/var/lib/snapd/snaps".into()],
             reversible: true,
             // Undo must restore the value this system had, so carry it into
@@ -417,22 +433,25 @@ impl Fix for FlatpakRemoveUnused {
             description: LocalizedText::new(
                 format!(
                     "Uninstall the Flatpak runtimes in the system installation that no \
-                     installed app needs ({} candidate(s): {}). Runtimes installed per-user \
-                     are left alone.",
-                    refs.len(),
-                    package_list(refs)
+                     installed app needs ({} candidate(s), listed below). Flatpak makes the \
+                     final decision: it keeps one that is still needed after all, and removes \
+                     the extensions of a runtime along with it. Runtimes installed per-user are \
+                     left alone.",
+                    refs.len()
                 ),
                 format!(
                     "إلغاء تثبيت بيئات تشغيل Flatpak في التثبيت النظامي التي لا يحتاجها أي \
-                     تطبيق مُثبَّت ({}: {}). ما ثُبِّت لكل مستخدم على حدة يُترك كما هو.",
-                    sysmedic_core::lang::count_ar(refs.len() as u64, "مرشّح", "مرشّحان", "مرشّحات"),
-                    package_list(refs)
+                     تطبيق مُثبَّت ({}، مذكورة أدناه). القرار النهائي لـ Flatpak: يُبقي ما يتبيّن أنه \
+                     ما زال لازمًا، ويزيل إضافات البيئة معها. ما ثُبِّت لكل مستخدم على حدة يُترك \
+                     كما هو.",
+                    count_ar(refs.len() as u64, "مرشّح", "مرشّحان", "مرشّحات")
                 ),
             ),
             commands: vec![FixCommand::new(
                 "flatpak",
                 &["uninstall", "--system", "--unused", "-y"],
             )],
+            scope: refs.clone(),
             affected_paths: vec!["/var/lib/flatpak".into()],
             reversible: false,
             undo: vec![],
@@ -443,9 +462,6 @@ impl Fix for FlatpakRemoveUnused {
     }
 }
 
-/// sshd's default port, assumed when no `sshd_config` could be read but a
-/// socket on it is exposed anyway.
-const SSH_DEFAULT_PORT: u16 = 22;
 /// Highest port number a rule spec may name.
 const MAX_PORT: u32 = 65535;
 /// Separator between the allow rules stored in one journal `restore` value.
@@ -482,6 +498,11 @@ fn parse_allow_rules(restore: &str) -> Vec<String> {
         .collect()
 }
 
+/// The journal `restore` value for `specs`, or `None` when there are none.
+fn join_rules(specs: &[String]) -> Option<String> {
+    (!specs.is_empty()).then(|| specs.join(&RULE_SEPARATOR.to_string()))
+}
+
 /// The rule spec for `port`.
 fn allow_rule(port: u16) -> String {
     format!("{port}/tcp")
@@ -490,64 +511,23 @@ fn allow_rule(port: u16) -> String {
 pub struct EnableUfw;
 
 impl EnableUfw {
-    /// The SSH ports this machine answers on, which the firewall must keep
-    /// open, or empty when it is not reachable over SSH.
-    ///
-    /// Moving sshd off 22 is one of the most common hardening steps, and a
-    /// version of this that only knew about 22 allowed a port nobody listened
-    /// on, enabled `deny incoming`, and locked the administrator out — while
-    /// its preview promised exactly the opposite. So the ports come from
-    /// sshd's own configuration (`SecurityInfo::ssh_ports`, every `Port`
-    /// directive, 22 by default), narrowed to the ones with an exposed socket
-    /// when any is seen:
-    ///
-    /// * configured and listening → those ports;
-    /// * configured but nothing listening (between `systemctl enable ssh` and
-    ///   the next boot) → every configured port;
-    /// * no `sshd_config` at all, but a socket exposed on 22 → 22, in case the
-    ///   configuration was simply unreadable.
-    fn ssh_ports(s: &Snapshot) -> Vec<u16> {
-        let exposed_tcp: Vec<u16> = s
-            .ports
-            .as_ref()
-            .map(|ports| {
-                ports
-                    .iter()
-                    .filter(|p| p.exposed && p.proto.starts_with("tcp"))
-                    .map(|p| p.port)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let configured: Vec<u16> = s
-            .security
-            .as_ref()
-            .map(|sec| sec.ssh_ports.clone())
-            .unwrap_or_default();
-        if configured.is_empty() {
-            return if exposed_tcp.contains(&SSH_DEFAULT_PORT) {
-                vec![SSH_DEFAULT_PORT]
-            } else {
-                Vec::new()
-            };
-        }
-        let live: Vec<u16> = configured
-            .iter()
-            .copied()
-            .filter(|p| exposed_tcp.contains(p))
-            .collect();
-        if live.is_empty() {
-            configured
-        } else {
-            live
-        }
-    }
-
     /// `ufw allow <spec>` — the numeric spec, not the `OpenSSH` application
     /// profile: the profile only exists if `openssh-server` installed it, and
     /// a missing profile makes ufw exit non-zero, which aborts the whole fix
     /// at its first command and leaves the firewall off.
     fn allow(spec: &str) -> FixCommand {
         FixCommand::new("ufw", &["allow", spec])
+    }
+
+    /// Whether `added` (the output of `ufw show added`) already lets `spec` in
+    /// from anywhere. Rules are printed as the commands that made them:
+    /// `ufw allow 22/tcp`, `ufw limit 22/tcp comment 'admin'`.
+    fn already_allowed(added: &str, spec: &str) -> bool {
+        added.lines().any(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            matches!(words[..], ["ufw", "allow" | "limit", s, ref rest @ ..]
+                if s == spec && matches!(rest.first(), None | Some(&"comment")))
+        })
     }
 }
 
@@ -573,17 +553,39 @@ impl Fix for EnableUfw {
     /// Reverse the fix, removing every SSH allowance this apply added.
     ///
     /// `disable` comes **first** on purpose. `undo` stops at its first failing
-    /// command, and `ufw delete` fails when the rule is already gone (the user
-    /// removed it by hand, say) — with the order reversed, that failure would
-    /// abort before the firewall was switched off and leave the machine in the
-    /// state the user just asked to leave. Disabled-with-a-stale-allow-rule is
-    /// harmless; enabled-when-you-asked-for-disabled is not.
+    /// command, so with the order reversed a failing `ufw delete` would leave
+    /// the firewall on, without the rule that keeps SSH reachable. (Deleting a
+    /// rule the user already removed by hand is not a failure: ufw says so and
+    /// exits 0.) Disabled-with-a-stale-allow-rule is harmless;
+    /// enabled-when-you-asked-for-disabled is not.
     fn undo_from(&self, restore: Option<&str>) -> Vec<FixCommand> {
         let mut commands = self.undo();
         for spec in restore.map(parse_allow_rules).unwrap_or_default() {
             commands.push(FixCommand::new("ufw", &["delete", "allow", &spec]));
         }
         commands
+    }
+
+    /// Leave the rules the user already had out of it.
+    ///
+    /// Listing ufw's rules needs root, so the preview cannot know them. For a
+    /// port that is already let in, `ufw allow` is at best a no-op, and undo
+    /// would then delete a rule the user wrote; at worst it replaces their
+    /// `ufw limit`, dropping the rate limit. Either way it is skipped and not
+    /// recorded. If the rules cannot be listed, nothing is recorded: undo then
+    /// leaves an unused allowance behind rather than risk removing theirs.
+    fn preflight(&self, plan: &FixPlan, runner: &dyn CommandRunner) -> Preflight {
+        let Ok(added) = runner.query(&FixCommand::new("ufw", &["show", "added"])) else {
+            return Preflight::default();
+        };
+        let (existing, new): (Vec<String>, Vec<String>) =
+            parse_allow_rules(plan.restore.as_deref().unwrap_or_default())
+                .into_iter()
+                .partition(|spec| Self::already_allowed(&added, spec));
+        Preflight {
+            skip: existing.iter().map(|spec| Self::allow(spec)).collect(),
+            restore: join_rules(&new),
+        }
     }
 
     fn plan(&self, s: &Snapshot) -> Option<FixPlan> {
@@ -605,8 +607,9 @@ impl Fix for EnableUfw {
         // refuses every new one — so the administrator discovers the lockout
         // at their next login, and `undo`, the thing that would put it right,
         // needs the access that was just removed. A fix advertised as safe and
-        // reversible must not be able to do that.
-        let ssh_ports = Self::ssh_ports(s);
+        // reversible must not be able to do that, so when the port cannot be
+        // determined the fix is not offered at all.
+        let ssh_ports = s.ssh_ports_to_keep()?;
         let specs: Vec<String> = ssh_ports.iter().map(|p| allow_rule(*p)).collect();
 
         // What the firewall will start blocking, named in the preview: the
@@ -642,7 +645,7 @@ impl Fix for EnableUfw {
                     }
                 ),
                 format!(
-                    " هذا الجهاز يستجيب على SSH، لذا يُسمح {} أولاً — بدون ذلك يمنع تفعيل \
+                    " هذا الجهاز يستجيب على SSH، لذا يُسمح {} أولًا — بدون ذلك يمنع تفعيل \
                      الجدار الناري كل دخول بعيد جديد.",
                     if specs.len() == 1 {
                         format!("للمنفذ {}", specs[0])
@@ -661,7 +664,7 @@ impl Fix for EnableUfw {
                     blocked.join(", ")
                 ),
                 format!(
-                    "\n\nمنافذ متاحة من الشبكة حالياً وستُمنع بعد التفعيل: {}.",
+                    "\n\nمنافذ متاحة من الشبكة حاليًا وستُمنع بعد التفعيل: {}.",
                     blocked.join("، ")
                 ),
             )
@@ -669,7 +672,7 @@ impl Fix for EnableUfw {
 
         // Carry the allowances into the journal so undo removes exactly what
         // this apply added, and nothing else.
-        let restore = (!specs.is_empty()).then(|| specs.join(&RULE_SEPARATOR.to_string()));
+        let restore = join_rules(&specs);
 
         Some(FixPlan {
             id: self.id().into(),
@@ -685,6 +688,7 @@ impl Fix for EnableUfw {
                 ),
             ),
             commands,
+            scope: vec![],
             affected_paths: vec!["/etc/ufw".into(), "/lib/systemd/system/ufw.service".into()],
             reversible: true,
             undo: self.undo_from(restore.as_deref()),
@@ -1333,25 +1337,56 @@ mod tests {
             ..Default::default()
         };
         let plan = AutoremoveKernels.plan(&s).unwrap();
-        assert!(
-            plan.description.en.contains("nodejs-doc"),
-            "{:?}",
-            plan.description.en
-        );
-        assert!(plan.description.en.contains("3 package(s) in total"));
-        assert!(plan.description.ar.contains("nodejs-doc"));
+        // Listed in the consent text, in both languages, and counted from what
+        // apt will do: one kernel, not the three installed.
+        assert_eq!(plan.scope.len(), 3);
+        assert!(plan.preview().contains("nodejs-doc"));
+        assert!(plan
+            .preview_in(sysmedic_core::Lang::Ar)
+            .contains("nodejs-doc"));
+        assert!(plan.description.en.contains("Purge 1 old kernel image(s)"));
+        assert!(plan.description.en.contains("2 other auto-installed"));
         assert!(plan.description.en.contains("/etc"));
         // And the affected-paths list no longer understates the blast radius.
         assert!(plan.affected_paths.iter().any(|p| p == "/etc"));
     }
 
     #[test]
-    fn autoremove_preview_truncates_a_long_package_list() {
-        let many: Vec<String> = (0..30).map(|i| format!("pkg{i}")).collect();
-        let listed = package_list(&many);
-        assert!(listed.contains("pkg0") && listed.contains("pkg11"));
-        assert!(listed.contains("(+18)"), "got: {listed}");
-        assert!(!listed.contains("pkg12"));
+    fn autoremove_is_not_offered_when_apt_would_keep_every_kernel() {
+        let mut s = unhealthy();
+        // Three old kernels installed, but apt would not remove any of them:
+        // the fix used to promise "Purge 3 old kernel image(s)" regardless.
+        s.packages.as_mut().unwrap().autoremovable = vec!["nodejs-doc".into()];
+        assert!(AutoremoveKernels.plan(&s).is_none());
+        s.packages.as_mut().unwrap().autoremovable.clear();
+        assert!(AutoremoveKernels.plan(&s).is_none());
+    }
+
+    #[test]
+    fn the_firewall_is_not_offered_when_the_ssh_port_is_uncertain() {
+        // sshd_config says 22, nothing listens there, and something does on
+        // 2222: `ssh.socket` with its own port, say. Allowing 22 and blocking
+        // 2222 is the lockout, so there is no plan.
+        let mut s = unhealthy();
+        s.ports = Some(vec![port("tcp", 2222)]);
+        assert!(EnableUfw.plan(&s).is_none());
+        s.ports = Some(vec![port("tcp", 2222), port("tcp", 22)]);
+        assert!(EnableUfw.plan(&s).is_some());
+    }
+
+    #[test]
+    fn rules_the_user_already_had_are_recognised() {
+        let added = "Added user rules (see 'ufw status' for running firewall):\n\
+                     ufw allow 22/tcp\n\
+                     ufw limit 2222/tcp comment 'admin'\n\
+                     ufw deny 2200/tcp\n\
+                     ufw allow from 10.0.0.1 to any port 2300 proto tcp\n";
+        assert!(EnableUfw::already_allowed(added, "22/tcp"));
+        assert!(EnableUfw::already_allowed(added, "2222/tcp"));
+        assert!(!EnableUfw::already_allowed(added, "2200/tcp"));
+        assert!(!EnableUfw::already_allowed(added, "2300/tcp"));
+        assert!(!EnableUfw::already_allowed(added, "2/tcp"));
+        assert!(!EnableUfw::already_allowed("(None)\n", "22/tcp"));
     }
 
     #[test]
@@ -1360,6 +1395,7 @@ mod tests {
             packages: Some(PackageInfo {
                 manager: Some("apt".into()),
                 old_kernels: vec!["a".into(), "b".into()],
+                autoremovable: vec!["linux-image-a".into()],
                 ..Default::default()
             }),
             ..Default::default()

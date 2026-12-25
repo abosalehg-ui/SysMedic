@@ -68,7 +68,7 @@ risk if ignored) with evidence and a suggested command.
 ```bash
 cargo run --release -p sysmedic-cli -- checkup            # colored report
 sysmedic checkup --format json                            # machine-readable
-sysmedic checkup --exit-code                              # exit 1 on High, 2 on Critical
+sysmedic checkup --exit-code                              # 1 on High, 2 on Critical (3: sysmedic failed)
 sysmedic checkup --format html --output report.html       # shareable report
 sysmedic explain storage.disk_nearly_full --lang ar       # explain any finding
 sysmedic checks                                           # list all rules
@@ -94,7 +94,8 @@ skipped gracefully and reported as a skipped check.
   and root login, inactive firewall and pending security updates, all with
   remedies.
 - **Network** — `sysmedic network` shows the default route, DNS, listening
-  ports (localhost vs network-exposed) and latency.
+  ports (localhost vs network-exposed) and latency. The latency is one `ping`
+  to `1.1.1.1` (Cloudflare), sent only when you run this command.
 
 ## Safe fixes (M3)
 
@@ -115,8 +116,10 @@ The desktop app has the same undo, under **Undo last fix…** in the main menu
 Before anything changes you see exactly what will run, which paths it touches,
 its risk, and whether it can be undone. The GUI and CLI never run as root: the
 privileged step goes through a small helper launched via **pkexec** and
-authorized by **polkit**. The helper accepts a fix *id* only and rebuilds the
-plan itself, so no command can be injected. There are two of them — one for
+authorized by **polkit**. The helper accepts a fix *id* and the *fingerprint* of
+the plan you were shown, and rebuilds the plan itself, so no command can be
+injected; if its plan differs from yours, it changes nothing and you are shown
+the new one. There are two of them — one for
 reversible setting changes and one for changes that permanently delete
 something — so the authorization prompt says which kind you are approving, and
 each refuses the other's fixes. Every applied fix is recorded in a
@@ -125,9 +128,10 @@ Current fixes: clear APT cache, trim the journal, remove old kernels, reduce
 retained snap revisions, remove unused Flatpak runtimes, enable the firewall.
 
 A fix also may not leave the machine harder to reach than it found it: when
-SysMedic can see that this host answers on SSH, enabling the firewall allows
-`22/tcp` before it turns `deny incoming` on, names that in the preview, and
-takes the rule back out on undo. Each fix declares which parts of the system
+this host answers on SSH, enabling the firewall allows its port (22 or whichever
+`sshd_config` sets) before it turns `deny incoming` on, names that in the
+preview, and takes the rule back out on undo unless you already had it. When
+SysMedic cannot tell which port SSH uses, it does not offer the fix. Each fix declares which parts of the system
 its plan reads, and the privileged helper collects only those — as root, it
 runs nothing the fix does not need.
 

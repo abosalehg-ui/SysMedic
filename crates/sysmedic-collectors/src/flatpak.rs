@@ -13,9 +13,13 @@ impl Collector for FlatpakCollector {
     fn collect(&self, snapshot: &mut Snapshot) {
         // `flatpak uninstall --unused` lists (and would remove) runtimes no
         // installed app needs. We only *list* here, never remove.
+        //
+        // `--system` because that is all `fix.flatpak_unused` touches, and
+        // because the per-user installation is a different one for root: the
+        // helper would otherwise rebuild another list than the user approved.
         let Some(runtimes) = util::run(
             "flatpak",
-            &["list", "--columns=application,ref", "--runtime"],
+            &["list", "--system", "--columns=application,ref", "--runtime"],
         ) else {
             return; // flatpak not installed
         };
@@ -24,7 +28,7 @@ impl Collector for FlatpakCollector {
         // are only recognisable by the app id they are named after.
         let unused = util::run(
             "flatpak",
-            &["list", "--app", "--columns=application,runtime"],
+            &["list", "--system", "--app", "--columns=application,runtime"],
         )
         .map(|apps| unused_refs(&runtimes, &apps))
         .unwrap_or_default();

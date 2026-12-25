@@ -8,15 +8,11 @@ use owo_colors::{OwoColorize, Stream};
 use sysmedic_core::alert::Alert;
 use sysmedic_core::finding::Severity;
 use sysmedic_core::score::grade_label_in;
-use sysmedic_core::{HealthReport, Lang, Snapshot};
+use sysmedic_core::{HealthReport, Lang};
 
 use crate::text::{tools, ALERTS, FINDINGS};
 use sysmedic_diskscan::human_size as human;
 use sysmedic_history::HistoryEntry;
-
-fn collect() -> Snapshot {
-    sysmedic_collectors::default_snapshot()
-}
 
 /// `sysmedic disk [path]`: scan a directory and show the largest subtrees.
 pub fn disk(path: Option<String>, depth: u32, top: usize, lang: Lang) -> Result<()> {
@@ -54,7 +50,7 @@ pub fn disk(path: Option<String>, depth: u32, top: usize, lang: Lang) -> Result<
 /// `sysmedic network`: default route, DNS, listening ports and latency.
 pub fn network(lang: Lang) -> Result<()> {
     let t = tools(lang);
-    let snapshot = collect();
+    let snapshot = sysmedic_collectors::collect_only(&["network", "ports"]);
 
     println!(
         "{}",

@@ -24,9 +24,11 @@ The security-critical surface is the privileged path:
   under its own action, accepts a fix **id** and the **fingerprint** of the
   previewed plan only — never a command or a serialized plan — and rebuilds
   the plan from a compiled-in registry, so a compromised unprivileged caller
-  cannot inject commands. The fingerprint (SHA-256 over the plan's commands,
-  validated for shape before any privileged work) makes the helper refuse a
-  rebuilt plan that would run anything other than what the user read. Each
+  cannot inject commands. The fingerprint (SHA-256 over the plan's commands and
+  the packages they would remove, validated for shape before any privileged
+  work) makes the helper refuse a rebuilt plan that would do anything other
+  than what the user read. It then prints its own plan for the caller to show;
+  approving that sends back a fingerprint, never the plan. Each
   helper also refuses the other tier's ids.
 - A helper collects **only the snapshot sections its fix declares**
   (`Fix::needs_collectors`), so applying one fix does not run sixteen external

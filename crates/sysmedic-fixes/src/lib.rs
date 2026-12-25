@@ -81,6 +81,13 @@ pub fn apply(
     runner: &dyn CommandRunner,
     journal: &mut Journal,
 ) -> Result<ApplyOutcome, FixError> {
+    let preflight = match fixes::find(&plan.id) {
+        Some(fix) => fix.preflight(plan, runner),
+        None => fixes::Preflight {
+            skip: Vec::new(),
+            restore: plan.restore.clone(),
+        },
+    };
     let index = journal.record_pending(JournalEntry {
         fix_id: plan.id.clone(),
         // The journal keeps the English title: it is a persisted record whose
@@ -90,13 +97,16 @@ pub fn apply(
         applied_at: journal::now_rfc3339(),
         reversible: plan.reversible,
         undo: plan.undo.clone(),
-        restore: plan.restore.clone(),
+        restore: preflight.restore,
         undone: false,
         state: journal::EntryState::Pending,
     })?;
 
     let mut outputs = Vec::new();
     for command in &plan.commands {
+        if preflight.skip.contains(command) {
+            continue;
+        }
         match runner.run(command) {
             Ok(output) => outputs.push(output),
             Err(e) => {
@@ -198,6 +208,29 @@ pub fn helper_lang_arg(lang: sysmedic_core::Lang) -> String {
     format!("{HELPER_LANG_FLAG}{}", lang.tag())
 }
 
+/// The helper's exit status when the plan it rebuilt as root is not the one the
+/// user approved. Its stdout is then that plan ([`plan_to_wire`]).
+///
+/// Refusing alone was a dead end: when the difference comes from something only
+/// root can read (a 0600 `sshd_config` naming the real port), every new
+/// unprivileged preview is wrong in the same way and every attempt is refused.
+/// Handing the plan back lets the caller show it and ask again.
+pub const HELPER_PLAN_CHANGED: u8 = 4;
+
+/// Serialize a plan for [`HELPER_PLAN_CHANGED`].
+pub fn plan_to_wire(plan: &FixPlan) -> String {
+    serde_json::to_string(plan).expect("a plan serializes")
+}
+
+/// The plan for `fix_id` out of a helper's stdout, or `None` when it is not
+/// one. The caller only displays it: approving it sends back its fingerprint,
+/// and the helper still builds the plan it runs by itself.
+pub fn plan_from_wire(stdout: &str, fix_id: &str) -> Option<FixPlan> {
+    serde_json::from_str::<FixPlan>(stdout.trim())
+        .ok()
+        .filter(|plan| plan.id == fix_id)
+}
+
 /// Default install path of the routine privileged helper. It must match the
 /// `org.freedesktop.policykit.exec.path` annotation in
 /// `data/io.github.abosalehg_ui.sysmedic.policy`, or polkit will fall through
@@ -247,6 +280,18 @@ pub fn helper_for_fix(fix_id: &str) -> Option<String> {
 /// run, as root, only what the fix actually needs.
 pub fn collectors_for(fix_id: &str) -> Option<&'static [&'static str]> {
     Some(fixes::find(fix_id)?.needs_collectors())
+}
+
+/// Every collector some fix reads: what listing the applicable fixes needs.
+pub fn collectors_for_all() -> Vec<&'static str> {
+    let mut names: Vec<_> = fixes::all()
+        .iter()
+        .flat_map(|fix| fix.needs_collectors())
+        .copied()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The helper that handles `undo`.
@@ -352,6 +397,49 @@ mod tests {
         assert_eq!(commands.last().unwrap().display(), "ufw disable");
         // Second undo finds nothing left.
         assert!(undo(&runner, &mut journal, sysmedic_core::Lang::En).is_err());
+    }
+
+    fn ufw_with_ssh(ports: &[u16]) -> FixPlan {
+        let mut snapshot = ufw_disabled();
+        snapshot.security.as_mut().unwrap().ssh_ports = ports.to_vec();
+        plan("fix.enable_ufw", &snapshot).unwrap()
+    }
+
+    #[test]
+    fn undo_leaves_the_users_own_firewall_rules_alone() {
+        // 22 was already allowed and 2222 rate-limited by the user; only 2200
+        // is ours. Undoing used to delete all three, so re-enabling the
+        // firewall afterwards was a lockout.
+        let runner =
+            RecordingRunner::answering("ufw allow 22/tcp\nufw limit 2222/tcp comment 'x'\n");
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::load(dir.path().join("j.json")).unwrap();
+        apply(&ufw_with_ssh(&[22, 2200, 2222]), &runner, &mut journal).unwrap();
+        undo(&runner, &mut journal, sysmedic_core::Lang::En).unwrap();
+        let shown: Vec<String> = runner.commands().iter().map(|c| c.display()).collect();
+        assert_eq!(
+            shown,
+            [
+                "ufw allow 2200/tcp",
+                "ufw --force enable",
+                "ufw disable",
+                "ufw delete allow 2200/tcp"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plan_survives_the_trip_back_from_the_helper() {
+        let plan = ufw_with_ssh(&[2222]);
+        let back = plan_from_wire(&plan_to_wire(&plan), "fix.enable_ufw").unwrap();
+        assert_eq!(back.fingerprint(), plan.fingerprint());
+        assert_eq!(
+            back.preview_in(sysmedic_core::Lang::Ar),
+            plan.preview_in(sysmedic_core::Lang::Ar)
+        );
+        // A plan for some other fix is not an answer to this request.
+        assert!(plan_from_wire(&plan_to_wire(&plan), "fix.autoremove").is_none());
+        assert!(plan_from_wire("Applied.", "fix.enable_ufw").is_none());
     }
 
     #[test]

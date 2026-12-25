@@ -98,8 +98,9 @@ pub fn build_window(app: &adw::Application) {
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
-        .tooltip_text(strings.about)
+        .tooltip_text(strings.main_menu)
         .build();
+    menu_button.update_property(&[gtk::accessible::Property::Label(strings.main_menu)]);
     header.pack_end(&menu_button);
 
     let clamp = adw::Clamp::builder()
@@ -429,10 +430,7 @@ fn install_undo_action(
                     let args = vec!["undo".to_string(), sysmedic_fixes::helper_lang_arg(lang)];
                     let result = gtk::gio::spawn_blocking(move || run_helper(helper, args))
                         .await
-                        .unwrap_or(Err((
-                            HelperFailure::Failed,
-                            "the helper could not be started".to_string(),
-                        )));
+                        .unwrap_or_else(|_| Err(HelperError::could_not_start()));
                     running.dismiss();
                     match result {
                         Ok(()) => toasts.add_toast(adw::Toast::new(strings.undo_done)),
@@ -472,36 +470,55 @@ fn show_about(parent: &adw::ApplicationWindow, lang: Lang) {
     about.present(Some(parent));
 }
 
+/// Why a privileged operation did not happen.
+struct HelperError {
+    failure: HelperFailure,
+    stderr: String,
+    /// The plan the helper would have run, when it is not the approved one.
+    plan_changed: Option<String>,
+}
+
+impl HelperError {
+    fn could_not_start() -> Self {
+        HelperError {
+            failure: HelperFailure::Failed,
+            stderr: "the helper could not be started".to_string(),
+            plan_changed: None,
+        }
+    }
+}
+
 /// Run a privileged helper action through pkexec — the one place the GUI
 /// launches it, for apply and undo alike.
 ///
 /// Returns the helper's own words on failure. `.status()` threw them away, so
 /// every failure — a dismissed password prompt, a missing helper, `apt-get`
 /// dying on a held dpkg lock — reached the user as the same sentence.
-fn run_helper(helper: String, args: Vec<String>) -> Result<(), (HelperFailure, String)> {
+fn run_helper(helper: String, args: Vec<String>) -> Result<(), HelperError> {
     match Command::new("pkexec").arg(&helper).args(&args).output() {
         Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err((
-            viewmodel::classify_failure(out.status.code()),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )),
+        Ok(out) => Err(HelperError {
+            failure: viewmodel::classify_failure(out.status.code()),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            plan_changed: (out.status.code() == Some(sysmedic_fixes::HELPER_PLAN_CHANGED.into()))
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned()),
+        }),
         // pkexec itself is missing or could not be spawned.
-        Err(e) => Err((HelperFailure::NotAuthorized, e.to_string())),
+        Err(e) => Err(HelperError {
+            failure: HelperFailure::NotAuthorized,
+            stderr: e.to_string(),
+            plan_changed: None,
+        }),
     }
 }
 
 /// Show the failure of a privileged operation, saying which of the three
 /// things went wrong and quoting the helper when it has something to say.
-fn show_failure(
-    window: &adw::ApplicationWindow,
-    lang: Lang,
-    title: &str,
-    (failure, stderr): (HelperFailure, String),
-) {
+fn show_failure(window: &adw::ApplicationWindow, lang: Lang, title: &str, error: HelperError) {
     let strings = Strings::for_lang(lang);
     let dialog = adw::AlertDialog::new(
         Some(title),
-        Some(&viewmodel::failure_body(failure, &stderr, lang)),
+        Some(&viewmodel::failure_body(error.failure, &error.stderr, lang)),
     );
     dialog.add_response("ok", strings.ok);
     dialog.present(Some(window));
@@ -518,11 +535,52 @@ pub fn response_appearance_for(reversible: bool) -> adw::ResponseAppearance {
     }
 }
 
-/// Ask polkit (via pkexec) to run the helper for `fix_id`, then re-scan.
+/// How many removed items are shown without having to unfold the list.
+const SCOPE_SHOWN_OPEN: usize = 12;
+
+/// Everything the user consents to, as start-aligned monospace text: centered
+/// proportional text made command lines hard to scan.
+///
+/// What the fix removes gets a list of its own that folds and scrolls. It can
+/// run to dozens of packages, and must be neither cut short nor push the
+/// commands and the buttons off the screen.
+fn plan_preview(plan: &FixPlan, lang: Lang) -> gtk::Box {
+    let text = |content: &str| {
+        let label = gtk::Label::new(Some(content));
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.add_css_class("monospace");
+        label.set_selectable(true);
+        label
+    };
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(&text(&plan.preview_without_scope_in(lang)));
+    if !plan.scope.is_empty() {
+        let list = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(220)
+            .child(&text(&plan.scope.join("\n")))
+            .build();
+        content.append(
+            &gtk::Expander::builder()
+                .label(plan.scope_heading_in(lang))
+                .expanded(plan.scope.len() <= SCOPE_SHOWN_OPEN)
+                .child(&list)
+                .build(),
+        );
+    }
+    content
+}
+
+/// Show `plan` and, if the user agrees, ask polkit (via pkexec) to run its
+/// helper, then re-scan. `note` goes above the plan when there is something to
+/// say about why it is being shown.
 fn confirm_and_apply(
     window: &adw::ApplicationWindow,
     lang: Lang,
     plan: &FixPlan,
+    note: Option<&str>,
     toasts: &adw::ToastOverlay,
     on_changed: RefreshFn,
 ) {
@@ -532,17 +590,12 @@ fn confirm_and_apply(
     } else {
         strings.reversible_no
     };
-    let dialog = adw::AlertDialog::new(Some(strings.confirm_fix_title), Some(reversibility));
-    // The preview (commands, paths, risk) as a start-aligned monospace block —
-    // centered proportional text made command lines hard to scan.
-    // `preview_in` now localizes the plan's title and description as well as
-    // the field labels, so an Arabic user reads the whole consent text.
-    let preview = gtk::Label::new(Some(&plan.preview_in(lang)));
-    preview.set_xalign(0.0);
-    preview.set_wrap(true);
-    preview.add_css_class("monospace");
-    preview.set_selectable(true);
-    dialog.set_extra_child(Some(&preview));
+    let body = match note {
+        Some(note) => format!("{note}\n\n{reversibility}"),
+        None => reversibility.to_string(),
+    };
+    let dialog = adw::AlertDialog::new(Some(strings.confirm_fix_title), Some(&body));
+    dialog.set_extra_child(Some(&plan_preview(plan, lang)));
     dialog.add_response("cancel", strings.cancel);
     dialog.add_response("apply", strings.apply);
     // An irreversible privileged change earns the destructive (red) style,
@@ -552,8 +605,8 @@ fn confirm_and_apply(
     dialog.set_close_response("cancel");
 
     let fix_id = plan.id.clone();
-    // The digest of the commands the user is reading. The helper rebuilds the
-    // plan as root and refuses if that one would run anything else.
+    // The digest of the plan the user is reading. The helper rebuilds it as
+    // root and refuses if that one would do anything else.
     let fingerprint = plan.fingerprint();
     let window = window.clone();
     // Separate handles for the response callback, so the originals stay
@@ -589,18 +642,28 @@ fn confirm_and_apply(
             // pkexec prompts polkit; the helper does the privileged work.
             let result = gtk::gio::spawn_blocking(move || run_helper(helper, args))
                 .await
-                .unwrap_or(Err((
-                    HelperFailure::Failed,
-                    "the helper could not be started".to_string(),
-                )));
+                .unwrap_or_else(|_| Err(HelperError::could_not_start()));
             running.dismiss();
             match result {
                 // Say it worked — a silent re-scan left users guessing whether
                 // the fix ran or the score just changed.
                 Ok(()) => toasts.add_toast(adw::Toast::new(strings.fix_applied)),
-                // Tell the user *which* thing went wrong, and what the helper
-                // said, instead of one sentence covering three situations.
-                Err(failure) => show_failure(&window, lang, strings.fix_failed_title, failure),
+                Err(error) => {
+                    // As root the fix would do something else: show that and
+                    // ask again. Approving it sends back its fingerprint.
+                    let rebuilt = error
+                        .plan_changed
+                        .as_deref()
+                        .and_then(|wire| sysmedic_fixes::plan_from_wire(wire, &fix_id));
+                    if let Some(plan) = rebuilt {
+                        let note = Some(strings.plan_changed);
+                        confirm_and_apply(&window, lang, &plan, note, &toasts, on_changed);
+                        return;
+                    }
+                    // Tell the user *which* thing went wrong, and what the
+                    // helper said, instead of one sentence for everything.
+                    show_failure(&window, lang, strings.fix_failed_title, error);
+                }
             }
             on_changed(); // re-scan so the UI reflects the new state
         });
@@ -767,7 +830,7 @@ fn report_view(
             let toasts = toasts.clone();
             let on_changed = on_changed.clone();
             button.connect_clicked(move |_| {
-                confirm_and_apply(&window, lang, &plan, &toasts, on_changed.clone());
+                confirm_and_apply(&window, lang, &plan, None, &toasts, on_changed.clone());
             });
             row.add_suffix(&button);
         }

@@ -81,6 +81,22 @@ fn checks_lists_every_rule() {
 }
 
 #[test]
+fn a_bad_argument_is_not_mistaken_for_a_critical_finding() {
+    // clap's own code for this is 2, which `--exit-code` gives to Critical.
+    for args in [
+        &["checkup", "--exitcode"][..],
+        &["--bogus"],
+        &["nosuchcommand"],
+    ] {
+        let out = sysmedic(args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?} explained nothing");
+    }
+    assert_eq!(sysmedic(&["--version"]).status.code(), Some(0));
+    assert_eq!(sysmedic(&["fix", "--help"]).status.code(), Some(0));
+}
+
+#[test]
 fn explain_rejects_an_unknown_id() {
     let out = sysmedic(&["explain", "not.a.real.finding"]);
     assert!(!out.status.success(), "an unknown id must not exit 0");

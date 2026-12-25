@@ -429,7 +429,7 @@ fn labels(lang: Lang) -> Labels {
             score: "درجة الصحّة",
             categories: "الفئات",
             findings: "النتائج",
-            healthy: "لا توجد مشكلات — النظام يبدو سليماً.",
+            healthy: "لا توجد مشكلات — النظام يبدو سليمًا.",
             cause: "السبب",
             dangerous: "هل هو خطير؟",
             impact: "التأثير",
@@ -437,7 +437,7 @@ fn labels(lang: Lang) -> Labels {
             if_ignored: "إذا أُهمل",
             evidence: "الدليل",
             suggested: "أمر مقترح",
-            coverage_note: "الفئات التي أمكن قياسها فعلاً؛ الدرجة محسوبة منها وحدها",
+            coverage_note: "الفئات التي أمكن قياسها فعلًا؛ الدرجة محسوبة منها وحدها",
             not_measured: "غير مقيس",
         },
         Lang::En => Labels {

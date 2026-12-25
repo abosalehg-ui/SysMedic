@@ -1,0 +1,24 @@
+name: Weekly audit
+
+# An advisory is published against code that has not changed, so a gate that
+# runs only on pushes and pull requests stays green until somebody happens to
+# open one: six had piled up in Cargo.lock that way.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency advisories (scheduled)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@daa3c1f1f9a9d46f686d9fc2f65773d0c293688b # v2.62.44
+        with:
+          tool: cargo-audit
+      - name: Audit Cargo.lock
+        run: cargo audit

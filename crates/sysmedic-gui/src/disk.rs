@@ -77,6 +77,52 @@ impl ScanObserver for ScanControl {
     }
 }
 
+/// Which scan owns the page.
+///
+/// Choosing a second folder while the first was still being walked left two
+/// scans writing to the same widgets: the first to finish hid the progress bar
+/// of the other, and the last to finish decided what was shown, whichever
+/// folder the user had picked. A new scan now cancels the previous one, whose
+/// result is then discarded.
+#[derive(Default)]
+struct ScanSession {
+    current: RefCell<Option<Arc<ScanControl>>>,
+}
+
+impl ScanSession {
+    /// Start a scan, cancelling the one in progress.
+    fn begin(&self) -> Arc<ScanControl> {
+        self.cancel();
+        let control = Arc::new(ScanControl::default());
+        *self.current.borrow_mut() = Some(control.clone());
+        control
+    }
+
+    /// Ask the current scan to stop. It still reports what it has found.
+    fn cancel(&self) {
+        if let Some(control) = self.current.borrow().as_ref() {
+            control.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn is_current(&self, control: &Arc<ScanControl>) -> bool {
+        self.current
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, control))
+    }
+
+    /// End the scan `control` belongs to. `false` when a newer one has taken
+    /// over, in which case the caller must not touch the page.
+    fn finish(&self, control: &Arc<ScanControl>) -> bool {
+        let current = self.is_current(control);
+        if current {
+            *self.current.borrow_mut() = None;
+        }
+        current
+    }
+}
+
 /// Which tile the keyboard is on. `None` means nothing is selected yet.
 type Selection = Rc<RefCell<Option<usize>>>;
 /// Starts a scan of the given directory.
@@ -273,6 +319,12 @@ pub fn disk_page(lang: Lang) -> gtk::Box {
         }
     }
 
+    let session = Rc::new(ScanSession::default());
+    cancel.connect_clicked({
+        let session = session.clone();
+        move |_| session.cancel()
+    });
+
     let start_scan: ScanFn = Rc::new({
         let tree = tree.clone();
         let area = area.clone();
@@ -283,7 +335,7 @@ pub fn disk_page(lang: Lang) -> gtk::Box {
         let list_heading = list_heading.clone();
         let selection = selection.clone();
         move |path: std::path::PathBuf| {
-            let control = Arc::new(ScanControl::default());
+            let control = session.begin();
             cancel.set_visible(true);
             progress.set_visible(true);
             subtitle.set_text(&scanning_label(lang, &path, 0));
@@ -291,21 +343,17 @@ pub fn disk_page(lang: Lang) -> gtk::Box {
             list_heading.set_visible(false);
             *selection.borrow_mut() = None;
 
-            let cancel_handler = cancel.connect_clicked({
-                let control = control.clone();
-                move |_| control.cancelled.store(true, Ordering::Relaxed)
-            });
-
             // Pulse while the walk proceeds and show the running entry count:
             // an unbounded walk has no percentage, but "184320 entries" proves
             // the scan is alive rather than wedged.
-            let ticker = glib::timeout_add_local(std::time::Duration::from_millis(150), {
+            glib::timeout_add_local(std::time::Duration::from_millis(150), {
+                let session = session.clone();
                 let control = control.clone();
                 let progress = progress.clone();
                 let subtitle = subtitle.clone();
                 let scanned_path = path.clone();
                 move || {
-                    if !progress.is_visible() {
+                    if !session.is_current(&control) {
                         return glib::ControlFlow::Break;
                     }
                     progress.pulse();
@@ -318,6 +366,7 @@ pub fn disk_page(lang: Lang) -> gtk::Box {
             });
 
             glib::spawn_future_local({
+                let session = session.clone();
                 let tree = tree.clone();
                 let area = area.clone();
                 let subtitle = subtitle.clone();
@@ -335,10 +384,11 @@ pub fn disk_page(lang: Lang) -> gtk::Box {
                     })
                     .await;
 
-                    ticker.remove();
+                    if !session.finish(&control) {
+                        return;
+                    }
                     progress.set_visible(false);
                     cancel.set_visible(false);
-                    cancel.disconnect(cancel_handler);
 
                     let was_cancelled = control.cancelled.load(Ordering::Relaxed);
                     match scanned {
@@ -515,11 +565,7 @@ fn draw_treemap(
                 layout.set_font_description(Some(&pango::FontDescription::from_string(font)));
                 layout.set_width(text_width);
                 layout.set_ellipsize(pango::EllipsizeMode::End);
-                layout.set_alignment(if rtl {
-                    pango::Alignment::Right
-                } else {
-                    pango::Alignment::Left
-                });
+                layout.set_alignment(start_alignment(&text, rtl));
                 cr.move_to(tile.rect.x + LABEL_INSET, tile.rect.y + dy);
                 pangocairo::functions::show_layout(cr, &layout);
             }
@@ -546,6 +592,23 @@ fn draw_treemap(
     tiles
 }
 
+/// The alignment that puts `text` at the start of its tile: right in an RTL
+/// interface, left otherwise, whatever script the name itself is in.
+///
+/// Pango swaps left and right for a line that runs against the direction of
+/// its context, so a plain `Right` in the Arabic interface sent every Latin
+/// folder name to the far left of its tile, away from the corner the Arabic
+/// ones started in. Naming the side by the text's own direction cancels that.
+fn start_alignment(text: &str, rtl: bool) -> pango::Alignment {
+    match pango::find_base_dir(text) {
+        pango::Direction::Rtl => pango::Alignment::Right,
+        pango::Direction::Ltr => pango::Alignment::Left,
+        // No strong character ("2024"): the line follows the context.
+        _ if rtl => pango::Alignment::Right,
+        _ => pango::Alignment::Left,
+    }
+}
+
 /// Flip a tile's x coordinate for a right-to-left layout: the largest entry
 /// belongs in the top-*right* corner when the rest of the window reads that
 /// way. Pure, so the mirroring is unit-tested without a drawing context.
@@ -556,6 +619,49 @@ fn mirror_x(x: f64, tile_width: f64, canvas_width: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_scan_takes_the_page_from_the_previous_one() {
+        let session = ScanSession::default();
+        let first = session.begin();
+        assert!(first.should_continue());
+        let second = session.begin();
+        // The old walk is told to stop, and its result is not shown.
+        assert!(!first.should_continue());
+        assert!(!session.finish(&first));
+        // Which left the new one running, and in charge.
+        assert!(second.should_continue());
+        assert!(session.is_current(&second));
+        // Stopping it by hand still shows the partial result.
+        session.cancel();
+        assert!(!second.should_continue());
+        assert!(session.finish(&second));
+        assert!(!session.is_current(&second));
+    }
+
+    #[test]
+    fn tile_names_start_at_the_reading_side_in_every_script() {
+        use pango::prelude::*;
+        // Real layouts: the swap being cancelled out is Pango's own.
+        let context = pangocairo::FontMap::default().create_context();
+        let width = 400 * pango::SCALE;
+        for (rtl, direction) in [
+            (true, pango::Direction::Rtl),
+            (false, pango::Direction::Ltr),
+        ] {
+            context.set_base_dir(direction);
+            for text in ["Downloads", "المستندات", "2024", "1.5 GiB"] {
+                let layout = pango::Layout::new(&context);
+                layout.set_text(text);
+                layout.set_width(width);
+                layout.set_alignment(start_alignment(text, rtl));
+                let (_, extents) = layout.extents();
+                let at_right = extents.x() + extents.width() >= width - pango::SCALE;
+                let at_left = extents.x() <= pango::SCALE;
+                assert_eq!((at_left, at_right), (!rtl, rtl), "{text} (rtl: {rtl})");
+            }
+        }
+    }
 
     #[test]
     fn human_size_formats() {
