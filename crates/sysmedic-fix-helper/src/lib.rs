@@ -10,7 +10,7 @@
 //! **fingerprint** of the plan the user consented to, never a command or a
 //! plan. It rebuilds the snapshot itself with root privileges, asks the fix
 //! registry for the plan, and refuses if that plan's fingerprint is not the
-//! one it was given — so a compromised unprivileged caller cannot smuggle in
+//! one it was given (handing the rebuilt plan back, for the user to review) — so a compromised unprivileged caller cannot smuggle in
 //! arbitrary commands, and a user cannot be shown one plan and have another
 //! run.
 //!
@@ -36,36 +36,24 @@
 use std::process::ExitCode;
 
 use sysmedic_core::fix::FixPlan;
+use sysmedic_core::lang::isolate;
 use sysmedic_core::Lang;
 #[cfg(test)]
 use sysmedic_fixes::helper_lang_arg as lang_arg;
 use sysmedic_fixes::{
-    apply, fix_ids_for, journal_path, plan, undo, CommandRunner, FixTier, Journal, RealRunner,
-    HELPER_LANG_FLAG as LANG_FLAG, SYSTEM_JOURNAL,
+    apply, fix_ids_for, journal_path, plan, plan_to_wire, undo, CommandRunner, FixTier, Journal,
+    RealRunner, HELPER_LANG_FLAG as LANG_FLAG, HELPER_PLAN_CHANGED, SYSTEM_JOURNAL,
 };
 
 /// Collect **only** what `fix_id` needs, as root.
 ///
-/// The helper used to call `default_snapshot()`, which runs all sixteen
-/// collectors: `smartctl` opening every block device, apt/dpkg/snap/flatpak
-/// parsing data that came off the network, `systemd-analyze`, a walk of
-/// `/var/log`. All of it as root, all of it to apply one fix that reads one
-/// section — and all of it between the user's password and anything visible
-/// happening. Each fix declares what its plan reads (`Fix::needs_collectors`),
-/// and this builds the snapshot from that alone.
-///
-/// Collection only — the helper needs no diagnostics to rebuild a plan.
+/// Running all sixteen collectors here meant `smartctl` opening every block
+/// device and apt/dpkg/snap/flatpak parsing data that came off the network, as
+/// root, to apply one fix that reads one section. Each fix declares what its
+/// plan reads (`Fix::needs_collectors`), and the snapshot is built from that
+/// alone.
 fn snapshot_for(fix_id: &str) -> sysmedic_core::Snapshot {
-    let needed = sysmedic_fixes::collectors_for(fix_id).unwrap_or(&[]);
-    let collectors: Vec<Box<dyn sysmedic_core::Collector>> =
-        sysmedic_collectors::default_collectors()
-            .into_iter()
-            .filter(|c| needed.contains(&c.name()))
-            .collect();
-    sysmedic_core::Engine::new()
-        .with_collectors(collectors)
-        .run()
-        .snapshot
+    sysmedic_collectors::collect_only(sysmedic_fixes::collectors_for(fix_id).unwrap_or(&[]))
 }
 
 fn open_journal() -> Result<Journal, String> {
@@ -73,6 +61,26 @@ fn open_journal() -> Result<Journal, String> {
     // is never `None` — but handle it rather than unwrapping in a root process.
     let path = journal_path().ok_or_else(|| "no journal path available".to_string())?;
     Journal::load(path).map_err(|e| e.to_string())
+}
+
+/// The journal for `apply` and `undo`, locked against a concurrent helper.
+fn open_journal_for_writing() -> Result<Journal, String> {
+    let path = journal_path().ok_or_else(|| "no journal path available".to_string())?;
+    Journal::open_exclusive(path).map_err(|e| e.to_string())
+}
+
+/// Why the helper did not do what it was asked.
+enum Refusal {
+    /// The plan rebuilt here is not the approved one. Carries the rebuilt plan
+    /// for the caller to show; see [`sysmedic_fixes::HELPER_PLAN_CHANGED`].
+    PlanChanged(Box<FixPlan>, Lang),
+    Error(String),
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Refusal::Error(message)
+    }
 }
 
 /// What the helper was asked to do. The only free-form inputs from the caller
@@ -158,21 +166,50 @@ pub fn parse_request(tier: FixTier, args: &[String]) -> Result<Request, String> 
 fn plan_changed_message(lang: Lang) -> &'static str {
     match lang {
         Lang::En => {
-            "the system changed since the preview, so the fix would no longer do exactly \
-             what you approved; run the checkup again and review the new preview"
+            "the fix would not do exactly what you approved: the system changed since the \
+             preview, or the preview could not see everything root can. Nothing was changed"
         }
         Lang::Ar => {
-            "تغيّر النظام منذ المعاينة، فلم يعد الإصلاح يفعل بالضبط ما وافقت عليه؛ \
-             أعد الفحص وراجع المعاينة الجديدة"
+            "لن يفعل الإصلاح بالضبط ما وافقت عليه: تغيّر النظام منذ المعاينة، أو أن المعاينة لم \
+             تَرَ كل ما يراه root. لم يتغيّر شيء"
         }
     }
 }
 
-fn run(tier: FixTier) -> Result<String, String> {
+/// The helper's report of a completed `apply`. The GUI and CLI show it as is.
+fn applied_message(fix_id: &str, title: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Applied {fix_id} ({title}). Journal: {SYSTEM_JOURNAL}"),
+        Lang::Ar => format!(
+            "طُبّق الإصلاح: {title} ({}). السجل: {}",
+            isolate(fix_id),
+            isolate(SYSTEM_JOURNAL)
+        ),
+    }
+}
+
+/// The helper's report of a completed `undo`.
+fn reverted_message(title: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Reverted: {title}"),
+        Lang::Ar => format!("تُراجِع عن: {title}"),
+    }
+}
+
+fn not_applicable_message(fix_id: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("fix '{fix_id}' is unknown or not applicable right now"),
+        Lang::Ar => format!("الإصلاح {} غير معروف أو لا ينطبق الآن", isolate(fix_id)),
+    }
+}
+
+fn run(tier: FixTier) -> Result<String, Refusal> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !sysmedic_fixes::is_root() {
         return Err(
-            "sysmedic-fix-helper must run as root; it is meant to be launched via pkexec".into(),
+            "sysmedic-fix-helper must run as root; it is meant to be launched via pkexec"
+                .to_string()
+                .into(),
         );
     }
     let runner: &dyn CommandRunner = &RealRunner;
@@ -186,23 +223,21 @@ fn run(tier: FixTier) -> Result<String, String> {
             fix_id,
             fingerprint,
         } => {
+            // Locked before looking at the system, so that the plan already
+            // reflects whatever another fix was in the middle of changing.
+            let mut journal = open_journal_for_writing()?;
             let snapshot = snapshot_for(&fix_id);
-            let plan = plan(&fix_id, &snapshot)
-                .ok_or_else(|| format!("fix '{fix_id}' is unknown or not applicable right now"))?;
+            let plan =
+                plan(&fix_id, &snapshot).ok_or_else(|| not_applicable_message(&fix_id, lang))?;
             // The consent check: what the user read must be what runs.
             if plan.fingerprint() != fingerprint {
-                return Err(plan_changed_message(lang).to_string());
+                return Err(Refusal::PlanChanged(Box::new(plan), lang));
             }
-            let mut journal = open_journal()?;
             let outcome = apply(&plan, runner, &mut journal).map_err(|e| e.to_string())?;
-            Ok(format!(
-                "Applied {} ({}). Journal: {SYSTEM_JOURNAL}",
-                outcome.fix_id,
-                plan.title_in(lang)
-            ))
+            Ok(applied_message(&outcome.fix_id, plan.title_in(lang), lang))
         }
         Action::Undo => {
-            let mut journal = open_journal()?;
+            let mut journal = open_journal_for_writing()?;
             // The entry to reverse is only known once the journal is read, so
             // the tier check happens here rather than in `parse_request`: this
             // binary was authorized for one class of change and must not
@@ -214,16 +249,17 @@ fn run(tier: FixTier) -> Result<String, String> {
                             "the last undoable fix '{}' is {entry_tier:?}; run the {entry_tier:?} \
                              helper instead",
                             entry.fix_id
-                        ));
+                        )
+                        .into());
                     }
                     None => {
-                        return Err(format!("cannot undo unknown fix '{}'", entry.fix_id));
+                        return Err(format!("cannot undo unknown fix '{}'", entry.fix_id).into());
                     }
                     _ => {}
                 }
             }
             let title = undo(runner, &mut journal, lang).map_err(|e| e.to_string())?;
-            Ok(format!("Reverted: {title}"))
+            Ok(reverted_message(&title, lang))
         }
         Action::ListJournal => {
             let journal = open_journal()?;
@@ -256,7 +292,12 @@ pub fn main_for(tier: FixTier) -> ExitCode {
             println!("{message}");
             ExitCode::SUCCESS
         }
-        Err(error) => {
+        Err(Refusal::PlanChanged(plan, lang)) => {
+            println!("{}", plan_to_wire(&plan));
+            eprintln!("sysmedic-fix-helper: {}", plan_changed_message(lang));
+            ExitCode::from(HELPER_PLAN_CHANGED)
+        }
+        Err(Refusal::Error(error)) => {
             eprintln!("sysmedic-fix-helper: {error}");
             ExitCode::FAILURE
         }
@@ -448,10 +489,23 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_changed_message_exists_in_both_languages() {
+    fn messages_follow_the_requested_language() {
         assert!(plan_changed_message(Lang::En).contains("preview"));
-        assert!(plan_changed_message(Lang::Ar)
-            .chars()
-            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+        assert_eq!(reverted_message("T", Lang::En), "Reverted: T");
+        assert!(applied_message("fix.x", "T", Lang::En).starts_with("Applied fix.x (T)"));
+        for text in [
+            plan_changed_message(Lang::Ar).to_string(),
+            applied_message("fix.x", "T", Lang::Ar),
+            reverted_message("T", Lang::Ar),
+            not_applicable_message("fix.x", Lang::Ar),
+        ] {
+            assert!(
+                text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)),
+                "{text}"
+            );
+            for english in ["Applied", "Reverted", "Journal", "unknown"] {
+                assert!(!text.contains(english), "{text}");
+            }
+        }
     }
 }

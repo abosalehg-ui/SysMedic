@@ -8,9 +8,18 @@
 use serde::Serialize;
 
 use crate::finding::Severity;
-use crate::lang::Lang;
+use crate::lang::{CountedNoun, Lang};
 use crate::snapshot::Snapshot;
 use crate::thresholds;
+
+/// Security updates, counted in the alert title.
+const SECURITY_UPDATES: CountedNoun = CountedNoun {
+    en_one: "security update",
+    en_many: "security updates",
+    ar_one: "تحديث أمني",
+    ar_two: "تحديثان أمنيان",
+    ar_many: "تحديثات أمنية",
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Alert {
@@ -116,8 +125,12 @@ pub fn evaluate_in(snapshot: &Snapshot, lang: Lang) -> Vec<Alert> {
                     id: "alert.security_updates",
                     urgency: Severity::High,
                     title: match lang {
-                        Lang::En => format!("{n} security update(s) available"),
-                        Lang::Ar => format!("يتوفّر {n} تحديث أمني"),
+                        Lang::En => {
+                            format!("{} available", SECURITY_UPDATES.render(n.into(), lang))
+                        }
+                        Lang::Ar => {
+                            format!("متوفّر الآن: {}", SECURITY_UPDATES.render(n.into(), lang))
+                        }
                     },
                     body: match lang {
                         Lang::En => "Install them to stay protected.".to_string(),
@@ -184,6 +197,25 @@ mod tests {
         assert!(!ar[0].body.contains('%'));
         // Same condition, same id — only the presentation differs.
         assert_eq!(en[0].id, ar[0].id);
+    }
+
+    #[test]
+    fn security_updates_are_counted_grammatically() {
+        let title = |n, lang| {
+            let s = Snapshot {
+                packages: Some(PackageInfo {
+                    security_upgrades: Some(n),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            evaluate_in(&s, lang)[0].title.clone()
+        };
+        assert_eq!(title(1, Lang::En), "1 security update available");
+        assert_eq!(title(5, Lang::En), "5 security updates available");
+        assert!(title(2, Lang::Ar).ends_with("تحديثان أمنيان"));
+        assert!(title(5, Lang::Ar).ends_with("5 تحديثات أمنية"));
+        assert!(title(15, Lang::Ar).ends_with("15 تحديث أمني"));
     }
 
     #[test]

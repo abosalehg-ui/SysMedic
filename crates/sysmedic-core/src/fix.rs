@@ -48,6 +48,11 @@ pub struct FixPlan {
     pub description: LocalizedText,
     /// Exact commands that would run, in order.
     pub commands: Vec<FixCommand>,
+    /// What the commands will act on, when the commands alone do not say:
+    /// `apt-get autoremove` names no package, so the packages go here. Part of
+    /// the [`FixPlan::fingerprint`] and listed in full in the preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
     /// Files and directories the fix creates, modifies or removes.
     pub affected_paths: Vec<String>,
     /// Whether SysMedic can undo this fix from its transaction journal.
@@ -75,6 +80,7 @@ struct PreviewLabels {
     yes: &'static str,
     no: &'static str,
     commands: &'static str,
+    scope: &'static str,
     affected_paths: &'static str,
     undo: &'static str,
 }
@@ -87,6 +93,7 @@ fn preview_labels(lang: Lang) -> PreviewLabels {
             yes: "yes",
             no: "no",
             commands: "Commands that will run:",
+            scope: "What will be removed",
             affected_paths: "Affected paths:",
             undo: "Undo:",
         },
@@ -96,6 +103,7 @@ fn preview_labels(lang: Lang) -> PreviewLabels {
             yes: "نعم",
             no: "لا",
             commands: "الأوامر التي ستُنفَّذ:",
+            scope: "ما سيُزال",
             affected_paths: "المسارات المتأثرة:",
             undo: "أوامر التراجع:",
         },
@@ -115,9 +123,12 @@ impl FixPlan {
     /// then re-reads a fresh preview instead of consenting to one thing and
     /// getting another.
     ///
-    /// Covers the commands only (program and arguments, in order): that is
-    /// what runs. The description can legitimately differ in wording between
-    /// languages or carry a size that changed by a few megabytes.
+    /// Covers the commands (program and arguments, in order) and the
+    /// [`scope`](FixPlan::scope) they act on, in any order. The scope matters
+    /// because `apt-get autoremove` is the same command whether it removes
+    /// one kernel or a database server along with it. The description is left
+    /// out: it can legitimately differ in wording between languages or carry
+    /// a size that changed by a few megabytes.
     pub fn fingerprint(&self) -> String {
         use sha2::{Digest as _, Sha256};
         let mut hasher = Sha256::new();
@@ -129,6 +140,13 @@ impl FixPlan {
                 hasher.update(b"\0");
             }
             hasher.update(b"\n");
+        }
+        let mut scope: Vec<&str> = self.scope.iter().map(String::as_str).collect();
+        scope.sort_unstable();
+        hasher.update(b"\nscope\0");
+        for item in scope {
+            hasher.update(item.as_bytes());
+            hasher.update(b"\0");
         }
         format!("{:x}", hasher.finalize())
     }
@@ -160,6 +178,22 @@ impl FixPlan {
     /// the priority: the part that must be understood before consenting is the
     /// description, not the field name.
     pub fn preview_in(&self, lang: Lang) -> String {
+        self.render_preview(lang, true)
+    }
+
+    /// [`FixPlan::preview_in`] without the list of what will be removed, for a
+    /// view that shows [`FixPlan::scope`] in a widget of its own under
+    /// [`FixPlan::scope_heading_in`].
+    pub fn preview_without_scope_in(&self, lang: Lang) -> String {
+        self.render_preview(lang, false)
+    }
+
+    /// The heading over the scope list, with its length.
+    pub fn scope_heading_in(&self, lang: Lang) -> String {
+        format!("{} ({}):", preview_labels(lang).scope, self.scope.len())
+    }
+
+    fn render_preview(&self, lang: Lang, with_scope: bool) -> String {
         use std::fmt::Write as _;
         let l = preview_labels(lang);
         let mut out = String::new();
@@ -176,6 +210,13 @@ impl FixPlan {
             let _ = writeln!(out, "\n{}", l.commands);
             for c in &self.commands {
                 let _ = writeln!(out, "  $ {}", c.display());
+            }
+        }
+        // Never shortened: this is what the user consents to losing.
+        if with_scope && !self.scope.is_empty() {
+            let _ = writeln!(out, "\n{}", self.scope_heading_in(lang));
+            for item in &self.scope {
+                let _ = writeln!(out, "  - {item}");
             }
         }
         if !self.affected_paths.is_empty() {
@@ -212,6 +253,7 @@ mod tests {
             title: LocalizedText::new("Enable the firewall", "تفعيل الجدار الناري"),
             description: LocalizedText::new("Turns on ufw.", "يشغّل ufw."),
             commands: vec![FixCommand::new("ufw", &["--force", "enable"])],
+            scope: vec![],
             affected_paths: vec!["/etc/ufw".into()],
             reversible: true,
             undo: vec![FixCommand::new("ufw", &["disable"])],
@@ -246,6 +288,45 @@ mod tests {
     }
 
     #[test]
+    fn the_fingerprint_and_the_preview_cover_what_will_be_removed() {
+        let plan = |scope: &[&str]| FixPlan {
+            id: "fix.autoremove".into(),
+            title: LocalizedText::new("t", "ع"),
+            description: LocalizedText::new("d", "و"),
+            commands: vec![FixCommand::new("apt-get", &["autoremove", "-y"])],
+            scope: scope.iter().map(|s| s.to_string()).collect(),
+            affected_paths: vec![],
+            reversible: false,
+            undo: vec![],
+            restore: None,
+            risk: Severity::Medium,
+            needs_root: true,
+        };
+        // The same command, but a database server joined the list since the
+        // user read it: not what they approved.
+        let read = plan(&["linux-image-a"]).fingerprint();
+        assert_ne!(
+            read,
+            plan(&["linux-image-a", "postgresql-16"]).fingerprint()
+        );
+        assert_ne!(plan(&["a", "b"]).fingerprint(), plan(&["ab"]).fingerprint());
+        // The order apt happens to print them in is not a difference.
+        assert_eq!(
+            plan(&["a", "b"]).fingerprint(),
+            plan(&["b", "a"]).fingerprint()
+        );
+
+        let names: Vec<String> = (0..40).map(|i| format!("pkg{i}")).collect();
+        let long = plan(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for name in &names {
+            assert!(long.preview().contains(&format!("- {name}\n")));
+        }
+        assert!(long.preview().contains("What will be removed (40):"));
+        assert!(long.preview_in(Lang::Ar).contains("ما سيُزال (40):"));
+        assert!(!long.preview_without_scope_in(Lang::En).contains("pkg0"));
+    }
+
+    #[test]
     fn fingerprint_shape_is_strict() {
         assert!(FixPlan::is_fingerprint(&"a".repeat(64)));
         assert!(!FixPlan::is_fingerprint(&"A".repeat(64)));
@@ -262,6 +343,7 @@ mod tests {
             title: LocalizedText::new("Enable the firewall", "تفعيل الجدار الناري"),
             description: LocalizedText::new("Turns on ufw.", "يشغّل ufw."),
             commands: vec![FixCommand::new("ufw", &["--force", "enable"])],
+            scope: vec![],
             affected_paths: vec!["/etc/ufw".into()],
             reversible: true,
             undo: vec![FixCommand::new("ufw", &["disable"])],

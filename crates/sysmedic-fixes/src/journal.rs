@@ -26,6 +26,8 @@ pub enum JournalError {
         #[source]
         source: std::io::Error,
     },
+    #[error("another SysMedic fix is being applied or undone; try again when it has finished")]
+    Busy,
 }
 
 /// How far an entry got. Written **before** the fix runs, so a crash or a
@@ -72,6 +74,10 @@ pub struct JournalEntry {
 pub struct Journal {
     #[serde(skip)]
     path: PathBuf,
+    /// Held for as long as this journal may be written; see
+    /// [`Journal::open_exclusive`].
+    #[serde(skip)]
+    _lock: Option<std::fs::File>,
     entries: Vec<JournalEntry>,
 }
 
@@ -108,7 +114,52 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(JournalError::Io { path, source: e }),
         };
-        Ok(Journal { path, entries })
+        Ok(Journal {
+            path,
+            _lock: None,
+            entries,
+        })
+    }
+
+    /// Load the journal at `path` for writing, keeping every other writer out
+    /// until the returned value is dropped.
+    ///
+    /// A save rewrites the whole file, so two fixes applied at once (the GUI
+    /// and a terminal, say) each saved their own copy and the later one erased
+    /// the other's entry: a change on the system with no way to undo it. The
+    /// lock is taken **before** the file is read. It fails with
+    /// [`JournalError::Busy`] instead of waiting, because the other fix may
+    /// legitimately take ten minutes.
+    pub fn open_exclusive(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+        use std::os::fd::AsRawFd as _;
+        let path = path.as_ref();
+        let lock_path = path.with_extension("lock");
+        let io = |source| JournalError::Io {
+            path: lock_path.clone(),
+            source,
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(io)?;
+        // SAFETY: flock on a descriptor `file` owns for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(match error.kind() {
+                std::io::ErrorKind::WouldBlock => JournalError::Busy,
+                _ => io(error),
+            });
+        }
+        let mut journal = Self::load(path)?;
+        journal._lock = Some(file);
+        Ok(journal)
     }
 
     pub fn entries(&self) -> &[JournalEntry] {
@@ -364,5 +415,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let j = Journal::load(dir.path().join("nope.json")).unwrap();
         assert!(j.entries().is_empty());
+    }
+
+    #[test]
+    fn only_one_writer_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/journal.json");
+        let mut first = Journal::open_exclusive(&path).unwrap();
+        assert!(matches!(
+            Journal::open_exclusive(&path),
+            Err(JournalError::Busy)
+        ));
+        first.record(entry("fix.a", true)).unwrap();
+        // Readers (the undo preview) are never kept out.
+        assert_eq!(Journal::load(&path).unwrap().entries().len(), 1);
+        drop(first);
+        // The next writer starts from what the first one saved.
+        let second = Journal::open_exclusive(&path).unwrap();
+        assert_eq!(second.entries().len(), 1);
     }
 }
