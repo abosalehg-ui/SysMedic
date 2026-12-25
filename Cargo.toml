@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 # Declared rather than discovered: the code uses `u64::is_multiple_of` (1.87)
 # and `std::sync::LazyLock` (1.80), so an older toolchain failed somewhere deep

@@ -1,7 +1,69 @@
 # Changelog
 
+All notable changes to SysMedic are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.2.1] — 2026-12-25
+
+### Security
+
+- **Enabling the firewall could still lock SSH out**, in cases the port
+  detection further down did not cover: `ListenAddress 0.0.0.0:2222`,
+  `Port=2222`, a relative `Include`, several paths on one `Include` line, and
+  a drop-in containing a `Match` block, which hid every setting after it. All
+  of them were read as port 22. sshd's configuration now has a parser of its
+  own, compared with the real `sshd -T` on every CI run. And whatever the
+  parser says, the fix is not offered when no configured SSH port is actually
+  listening while other TCP ports are.
+- The `sudo ufw enable` command shown for copying had the same lockout; it now
+  allows the SSH port first.
+- **Consent covers what is removed, not only the command.** `apt-get
+  autoremove` is the same command whether it removes one kernel or a database
+  server with it. The packages (and Flatpak runtimes) are now part of the
+  plan's fingerprint and all listed in the preview, which used to stop at
+  twelve.
+- Undoing the firewall fix no longer deletes `ufw` rules you had written
+  yourself, and applying it no longer replaces a `ufw limit` with an `allow`.
+- Six RUSTSEC advisories cleared from `Cargo.lock`, and a weekly audit that
+  does not wait for a pull request.
+
+### Fixed
+
+- When the helper refused a plan because root can see more than the preview
+  could, every retry was refused the same way. The GUI and CLI now show the
+  plan as root sees it and ask again.
+- A fix stopped after its time limit left the processes it had started running
+  as root. The whole process group is stopped, politely first.
+- Two fixes applied at the same time could erase each other's journal entry,
+  and with it the way to undo one. The second now says that another is running.
+- A bad command-line argument exits 3 as documented, not 2, which means
+  "critical finding".
+- Choosing a second folder on the Disk Usage page during a scan left two scans
+  competing for the page.
+- Disk usage counts the space files occupy: a sparse disk image no longer
+  shows at its full size, nor a hard-linked file once per link.
+- "Overheating" no longer fires on a low vendor limit alone (55 °C on DDR5
+  modules) or on a zone's *passive* trip point; the sensor has to be within
+  10 °C of its critical limit.
+- "Remove old kernels" is offered only when apt would remove one.
+- An IPv6-only connection counts as online.
+- Browsers' temporary UDP sockets are not listed as exposed services, and one
+  service on IPv4 and IPv6 is listed once.
+- A wireless mouse's battery is not taken for the laptop's.
+- Latin folder names in the Arabic treemap start on the right, like the rest.
+- The main menu button is announced as "Main menu", not "About SysMedic".
+- The helper's success messages follow the interface language; "5 تحديثات
+  أمنية" takes the form the number demands; tanween is written one way.
+
+### Changed
+
+- `sysmedic fix`, `sysmedic network` and the privileged helper run only the
+  collectors they need.
+
+The following had accumulated since 0.2.0:
 
 ### Security
 
@@ -340,12 +402,6 @@
   (said 27 and 21; there are 28), now guarded by a test.
 - `padding-inline-*` instead of physical properties on the Arabic page.
 
-All notable changes to SysMedic are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
-[Semantic Versioning](https://semver.org/).
-
-## [Unreleased]
-
 ## [0.2.0] — 2026-07-26
 
 The hardening-and-honesty release: everything from the comprehensive
@@ -449,5 +505,7 @@ The full doctor's visit: **checkup → diagnose → explain → prescribe → fo
   notifications with alert thresholds; append-only health-score history with a
   GUI trend strip; PDF export via a headless browser (HTML fallback).
 
-[Unreleased]: https://github.com/abosalehg-ui/SysMedic/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/abosalehg-ui/SysMedic/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/abosalehg-ui/SysMedic/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/abosalehg-ui/SysMedic/releases/tag/v0.2.0
 [0.1.0]: https://github.com/abosalehg-ui/SysMedic/releases/tag/v0.1.0

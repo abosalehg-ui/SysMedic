@@ -78,15 +78,16 @@ The GUI/CLI never run as root. On confirmation they launch
 `sysmedic-fix-helper` through **pkexec**, which asks **polkit** to authorize
 the `io.github.abosalehg_ui.sysmedic.run-fix` action; only then does the helper
 run as root. The trust boundary is deliberately narrow: the helper accepts a
-fix **id** only — never a command or a serialized plan — and rebuilds the plan
+fix **id** and a fingerprint — never a command or a serialized plan — and rebuilds the plan
 itself from a fresh privileged snapshot, so a compromised unprivileged caller
 cannot inject commands. Every fix must present a `FixPlan` (description, exact
 structured commands, affected paths, reversibility, undo commands, risk) before
 the user can confirm. The preview is built from an unprivileged snapshot and
 the helper rebuilds the plan from a root snapshot, so the caller also passes
-the preview's **fingerprint** (a SHA-256 over its commands) and the helper
-refuses to run a plan whose commands differ: what the user read is what runs,
-or nothing runs. Applied
+the preview's **fingerprint** (a SHA-256 over its commands and the packages they
+would remove) and the helper refuses to run a plan that differs: what the user
+read is what runs, or nothing runs. On a mismatch it prints its own plan and
+exits 4, and the caller asks for consent again. Applied
 fixes are recorded in a transaction journal (`/var/lib/sysmedic/journal.json`)
 that powers undo. The fix engine itself is pure and unit-tested through a
 `CommandRunner` seam, so the security-critical logic is verified without
